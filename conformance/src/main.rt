@@ -1,0 +1,435 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs crumbs on the cookie tests of web-platform-tests whose cases are tables. A file's table is an array of objects in
+//! JavaScript: the lines that a server sets, what the page then has, and where it looks. This program reads the tables from the
+//! unchanged files. It knows only what they use, and it stops at anything else, so that no case is left out in silence.
+
+#![dialect(Rust)]
+
+use crumbs::{Address, Context, Jar};
+use std::fs;
+use std::process::ExitCode;
+
+const NOW: u64 = 1_800_000_000;
+const HOST: &str = "web-platform.test";
+const SCRIPT: Context = Context::Script { is_same_site: true };
+
+/// How a file sets its cookies and looks at what is there.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// By a response, and then by a page's script: at the default path, or at the page itself if the case says so.
+    Response,
+    /// The same, and once more by a script of the page alone.
+    ResponseAndScript,
+    /// By a script of the page, once for each control character. A tab is the only one that a cookie may have.
+    ControlCharacters,
+    /// By a response that leads to another address, where the page looks. The text is added to each line.
+    Redirect(&'static str),
+}
+
+struct File {
+    name: &'static str,
+    /// The page, whose folder is the name's.
+    host: &'static str,
+    is_secure: bool,
+    how: How,
+    /// How many cases it has.
+    count: usize,
+}
+
+const FILES: [File; 14] = [
+    // One of its cases sets a Secure cookie and expects it, which a page over http cannot have. So this is one over https.
+    File { name: "attributes/attributes-ctl.sub.html", host: "web-platform.test", is_secure: true, how: How::ControlCharacters, count: 429 },
+    File { name: "attributes/expires.html", host: "web-platform.test", is_secure: false, how: How::ResponseAndScript, count: 22 },
+    File { name: "attributes/invalid.html", host: "web-platform.test", is_secure: false, how: How::Response, count: 26 },
+    File { name: "attributes/max-age.html", host: "web-platform.test", is_secure: false, how: How::Response, count: 15 },
+    File { name: "attributes/path-redirect.html", host: "web-platform.test", is_secure: false, how: How::Redirect(""), count: 18 },
+    File { name: "attributes/path.html", host: "web-platform.test", is_secure: false, how: How::Response, count: 21 },
+    File {
+        name: "attributes/resources/domain-child.sub.html",
+        host: "www.web-platform.test",
+        is_secure: false,
+        how: How::Redirect("; path=/cookies/attributes"),
+        count: 54,
+    },
+    File { name: "attributes/secure.https.html", host: "web-platform.test", is_secure: true, how: How::Response, count: 9 },
+    File { name: "encoding/charset.html", host: "web-platform.test", is_secure: false, how: How::Response, count: 6 },
+    // 18 of its cases are a list of names.
+    File { name: "name/name.html", host: "web-platform.test", is_secure: false, how: How::Response, count: 45 },
+    File { name: "ordering/resources/ordering-child.sub.html", host: "www.web-platform.test", is_secure: false, how: How::Redirect(""), count: 4 },
+    File { name: "size/attributes.www.sub.html", host: "www.web-platform.test", is_secure: false, how: How::Response, count: 14 },
+    File { name: "size/name-and-value.html", host: "web-platform.test", is_secure: false, how: How::Response, count: 11 },
+    File { name: "value/value.html", host: "web-platform.test", is_secure: false, how: How::Response, count: 28 },
+];
+
+/// The values of these files' JavaScript.
+#[derive(Clone, Debug)]
+enum Value {
+    Text(String),
+    Number(usize),
+    Bool(bool),
+    List(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+/// Reads values from a file's text, for one control character.
+struct Reader<'a> {
+    text: &'a [char],
+    at: usize,
+    control: u8,
+}
+
+impl Reader<'_> {
+    fn fail(&self, what: &str) -> ! {
+        let rest: String = self.text[self.at..].iter().take(60).collect();
+        panic!("{what} at: {rest}")
+    }
+
+    /// The next character that is no space and in no comment.
+    fn peek(&mut self) -> char {
+        loop {
+            while self.text[self.at].is_whitespace() {
+                self.at += 1;
+            }
+            if self.text[self.at] != '/' || self.text[self.at + 1] != '/' {
+                return self.text[self.at];
+            }
+            while self.text[self.at] != '\n' {
+                self.at += 1;
+            }
+        }
+    }
+
+    fn takes(&mut self, c: char) -> bool {
+        let is = self.peek() == c;
+        if is {
+            self.at += 1;
+        }
+        is
+    }
+
+    fn needs(&mut self, c: char) {
+        if !self.takes(c) {
+            self.fail("another character is expected");
+        }
+    }
+
+    fn word(&mut self) -> String {
+        self.peek();
+        let start = self.at;
+        while self.text[self.at].is_ascii_alphanumeric() {
+            self.at += 1;
+        }
+        self.text[start..self.at].iter().collect()
+    }
+
+    /// Texts joined by `+`, or one value.
+    fn value(&mut self) -> Value {
+        let mut value = self.part();
+        while self.takes('+') {
+            let more = self.part();
+            value = Value::Text(format!("{}{}", text(value), text(more)));
+        }
+        value
+    }
+
+    fn part(&mut self) -> Value {
+        let mut value = match self.peek() {
+            '"' | '\'' | '`' => self.string(),
+            '[' => {
+                self.at += 1;
+                let mut all = Vec::new();
+                while !self.takes(']') {
+                    all.push(self.value());
+                    if !self.takes(',') && self.peek() != ']' {
+                        self.fail("a list goes on");
+                    }
+                }
+                Value::List(all)
+            }
+            '{' => {
+                self.at += 1;
+                let mut all = Vec::new();
+                while !self.takes('}') {
+                    let name = self.word();
+                    self.needs(':');
+                    all.push((name, self.value()));
+                    if !self.takes(',') && self.peek() != '}' {
+                        self.fail("an object goes on");
+                    }
+                }
+                Value::Object(all)
+            }
+            _ => self.named(),
+        };
+        while self.takes('.') {
+            let method = self.word();
+            self.needs('(');
+            let count = number(self.value());
+            self.needs(')');
+            let text = text(value);
+            value = Value::Text(match method.as_str() {
+                "repeat" => text.repeat(count),
+                "slice" => text.chars().skip(count).collect(),
+                _ => self.fail("an unknown method"),
+            });
+        }
+        value
+    }
+
+    fn string(&mut self) -> Value {
+        let quote = self.text[self.at];
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            let c = self.text[self.at];
+            self.at += 1;
+            if c == quote {
+                return Value::Text(out);
+            }
+            if c == '\\' {
+                let escaped = self.text[self.at];
+                self.at += 1;
+                out.push(match escaped {
+                    'n' => '\n',
+                    't' => '\t',
+                    '"' | '\'' | '\\' => escaped,
+                    _ => self.fail("an unknown escape"),
+                });
+            } else if c == '$' && quote == '`' && self.text[self.at] == '{' {
+                self.at += 1;
+                let value = self.value();
+                self.needs('}');
+                out.push_str(&match value {
+                    Value::Number(n) => n.to_string(),
+                    value => text(value),
+                });
+            } else if c == '\n' && quote != '`' {
+                self.fail("a string ends before");
+            } else {
+                out.push(c);
+            }
+        }
+    }
+
+    /// A number, or what the files give a name to.
+    fn named(&mut self) -> Value {
+        let name = self.word();
+        if let Ok(number) = name.parse::<usize>() {
+            return Value::Number(number);
+        }
+        Value::Text(match name.as_str() {
+            "true" => return Value::Bool(true),
+            "false" => return Value::Bool(false),
+            "host" => String::from(HOST),
+            "wwwHost" => format!("www.{HOST}"),
+            "www1Host" => format!("www1.{HOST}"),
+            "www2wwwHost" => format!("www2.www.{HOST}"),
+            "port" => String::from("8000"),
+            "path" => String::from("/cookies/attributes"),
+            "ctl" => {
+                self.needs('.');
+                match self.word().as_str() {
+                    "chr" => String::from(char::from(self.control)),
+                    "code" => match self.text[self.at] {
+                        // Only in a case's name.
+                        '.' => {
+                            for expected in ".toString(16)".chars() {
+                                self.needs(expected);
+                            }
+                            format!("{:x}", self.control)
+                        }
+                        _ => return Value::Number(usize::from(self.control)),
+                    },
+                    _ => self.fail("an unknown part of ctl"),
+                }
+            }
+            "getTLD" => {
+                let domain = self.argument();
+                String::from(&domain[domain.rfind('.').expect("a dot")..])
+            }
+            // www.web-platform.test is www.wEb-pLaTfOrM.test.
+            "makeBizarre" => {
+                let domain = self.argument();
+                let mut labels: Vec<String> = domain.split('.').map(String::from).collect();
+                let second = labels.len() - 2;
+                labels[second] =
+                    labels[second].chars().enumerate().map(|(i, c)| if i % 2 == 1 { c.to_ascii_uppercase() } else { c }).collect();
+                labels.join(".")
+            }
+            "changeTLD" => format!("{}zzz", self.argument()),
+            "cookieStringWithNameAndValueLengths" => {
+                self.needs('(');
+                let name = number(self.value());
+                self.needs(',');
+                let value = number(self.value());
+                self.needs(')');
+                format!("{}={}", "t".repeat(name), "1".repeat(value))
+            }
+            _ => self.fail("an unknown name"),
+        })
+    }
+
+    fn argument(&mut self) -> String {
+        self.needs('(');
+        let value = self.value();
+        self.needs(')');
+        text(value)
+    }
+}
+
+fn text(value: Value) -> String {
+    match value {
+        Value::Text(text) => text,
+        other => panic!("{other:?} is no text"),
+    }
+}
+
+fn number(value: Value) -> usize {
+    match value {
+        Value::Number(number) => number,
+        other => panic!("{other:?} is no number"),
+    }
+}
+
+struct Case {
+    name: String,
+    cookies: Vec<String>,
+    /// None if the file works it out.
+    expected: Option<String>,
+    is_default_path: bool,
+    location: Option<String>,
+}
+
+fn case(value: Value) -> Case {
+    let Value::Object(members) = value else { panic!("a case is an object") };
+    let mut case = Case { name: String::new(), cookies: Vec::new(), expected: None, is_default_path: true, location: None };
+    for (name, value) in members {
+        match name.as_str() {
+            "name" => case.name = text(value),
+            "cookie" => match value {
+                Value::List(all) => case.cookies = all.into_iter().map(text).collect(),
+                one => case.cookies = vec![text(one)],
+            },
+            "expected" => case.expected = Some(text(value)),
+            "defaultPath" => match value {
+                Value::Bool(is) => case.is_default_path = is,
+                other => panic!("{other:?} is no Bool"),
+            },
+            "location" => case.location = Some(text(value)),
+            _ => panic!("{name} is no part of a case"),
+        }
+    }
+    assert!(case.cookies.len() > 0 && case.name.len() > 0, "a case has cookies and a name");
+    case
+}
+
+/// The place after the one `mark` of a file.
+fn after(source: &[char], mark: &str) -> usize {
+    let mark: Vec<char> = mark.chars().collect();
+    let places: Vec<usize> = (0..source.len() - mark.len()).filter(|i| source[*i..*i + mark.len()] == mark[..]).collect();
+    assert!(places.len() == 1, "the file has one such place");
+    places[0] + mark.len()
+}
+
+fn cases(source: &[char], at: usize, control: u8) -> Vec<Case> {
+    let Value::List(all) = (Reader { text: source, at, control }).value() else { panic!("a table is a list") };
+    all.into_iter().map(case).collect()
+}
+
+fn address(is_secure: bool, host: &str, path: &str) -> Address {
+    let made = if is_secure { Address::https(host, path) } else { Address::http(host, path) };
+    made.expect("an address")
+}
+
+/// `http://HOST:8000/PATH`, or a path at `host`.
+fn location(text: &str, host: &str) -> Address {
+    match text.strip_prefix("http://") {
+        Some(rest) => {
+            let (host, path) = rest.split_once(":8000").expect("a host and a port");
+            address(false, host, path)
+        }
+        None => address(false, host, text),
+    }
+}
+
+fn main() -> ExitCode {
+    let mut all = 0;
+    let mut failed = 0;
+    for file in &FILES {
+        let source: Vec<char> = fs::read_to_string(format!("cookies/{}", file.name)).expect("a readable file").chars().collect();
+        let table = after(&source, "Tests = ");
+        let folder = &file.name[..file.name.rfind('/').expect("a folder")];
+        let page = address(file.is_secure, file.host, &format!("/cookies/{}", file.name));
+        let setter = address(file.is_secure, file.host, "/cookies/resources/cookie.py");
+        let reader = address(file.is_secure, file.host, "/cookies/resources/echo-cookie.html");
+        // Each case, by whom it is set, where the page looks, and what it is to find.
+        let mut runs: Vec<(Case, &Address, Context, Address, String)> = Vec::new();
+        match file.how {
+            How::ControlCharacters => {
+                for control in (0..0x20u8).chain([0x7f]) {
+                    for case in cases(&source, table, control) {
+                        let expected = if control == b'\t' { String::from(case.cookies[0].split(';').next().unwrap_or("")) } else { String::new() };
+                        runs.push((case, &page, SCRIPT, page.clone(), expected));
+                    }
+                }
+            }
+            How::Redirect(end) => {
+                for mut case in cases(&source, table, 0) {
+                    for cookie in &mut case.cookies {
+                        cookie.push_str(end);
+                    }
+                    let to = location(case.location.as_ref().expect("a location"), file.host);
+                    let expected = case.expected.clone().expect("what is expected");
+                    runs.push((case, &setter, Context::SameSite, to, expected));
+                }
+            }
+            How::Response | How::ResponseAndScript => {
+                let mut table = cases(&source, table, 0);
+                if file.name == "name/name.html" {
+                    let at = after(&source, "for (const name of ");
+                    let Value::List(names) = (Reader { text: &source, at, control: 0 }).value() else { panic!("a list of names") };
+                    for name in names {
+                        let cookie = format!("{}=test", text(name));
+                        let (name, expected) = (cookie.clone(), Some(cookie.clone()));
+                        table.push(Case { name, cookies: vec![cookie], expected, is_default_path: true, location: None });
+                    }
+                }
+                for case in table {
+                    let expected = case.expected.clone().expect("what is expected");
+                    if file.how == How::ResponseAndScript {
+                        let name = format!("{} (script)", case.name);
+                        let again = Case { name, cookies: case.cookies.clone(), expected: None, is_default_path: false, location: None };
+                        runs.push((again, &page, SCRIPT, page.clone(), expected.clone()));
+                    }
+                    let place = if case.is_default_path { reader.clone() } else { page.clone() };
+                    runs.push((case, &setter, Context::SameSite, place, expected));
+                }
+            }
+        }
+        let mut wrong = 0;
+        for (case, from, context, to, expected) in &runs {
+            let mut jar = Jar::new();
+            for cookie in &case.cookies {
+                // A field of HTTP ends where its line does.
+                let line = if *context == SCRIPT { cookie.as_str() } else { cookie.split('\n').next().unwrap_or("") };
+                let _ = jar.receive_in(from, line.as_bytes(), NOW, *context);
+            }
+            let found = jar.header_in(to, NOW, SCRIPT).unwrap_or_default();
+            if found != expected.as_bytes() {
+                wrong += 1;
+                println!("FAILED {}: {}: {:?} is {:?}", file.name, case.name, expected, String::from_utf8_lossy(&found));
+            }
+        }
+        if runs.len() != file.count {
+            wrong += 1;
+            println!("FAILED {}: it has {} cases, and not {}", file.name, runs.len(), file.count);
+        }
+        println!("{:4} cases of {folder}: {}", runs.len(), &file.name[folder.len() + 1..]);
+        all += runs.len();
+        failed += wrong;
+    }
+    println!("{all} cases, {failed} failed");
+    if failed == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

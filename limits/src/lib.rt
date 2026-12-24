@@ -1,0 +1,108 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`), and calls all of crumbs. Its proof
+//! fails if crumbs does not say the same of its own functions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use crumbs::{
+    Address, AddressError, Context, Cookie, CookieError, Jar, LoadError, LoadErrorKind, MAX_AGE, MAX_ATTRIBUTE, MAX_COOKIES,
+    MAX_NAME_VALUE, MAX_PER_DOMAIN, Options, Parts, SameSite, SetCookie,
+};
+
+/// A client's request and the response to it.
+pub fn exchange(jar: &mut Jar, host: &str, path: &str, lines: &[Vec<u8>], now: u64) -> Result<Option<Vec<u8>>, AddressError> {
+    let address = Address::https(host, path)?;
+    let sent = jar.header(&address, now);
+    for line in lines {
+        let _ = jar.receive(&address, line, now);
+    }
+    Ok(sent)
+}
+
+/// A request in a page, over a connection that is not secure.
+pub fn in_page(jar: &mut Jar, host: &str, suffix: &str, line: &[u8], now: u64) -> Result<Option<Vec<u8>>, CookieError> {
+    let address = match Address::http(host, "/") {
+        Ok(address) => match address.public_suffix(suffix) {
+            Ok(address) => address,
+            Err(_) => return Err(CookieError::PublicSuffix),
+        },
+        Err(_) => return Err(CookieError::Domain),
+    };
+    if address.is_secure() || address.host().len() == 0 || address.path().len() == 0 {
+        return Ok(None);
+    }
+    jar.receive_in(&address, line, now, Context::Script { is_same_site: true })?;
+    Ok(jar.header_in(&address, now, Context::CrossSiteNavigation { is_safe: true }))
+}
+
+/// What a line says that is no longer than it may be.
+pub fn described(line: &[u8]) -> Result<(usize, usize, u64), CookieError> {
+    let cookie = SetCookie::parse(line)?;
+    let of_text = cookie.name().len().saturating_add(cookie.value().len());
+    let of_attributes = cookie.domain().unwrap_or(b"").len().saturating_add(cookie.path().unwrap_or(b"").len());
+    if of_text > MAX_NAME_VALUE || of_attributes > MAX_ATTRIBUTE || (cookie.is_secure() && cookie.is_http_only()) {
+        return Err(CookieError::TooLong);
+    }
+    let end = if cookie.same_site() == SameSite::Unset { cookie.expires() } else { cookie.max_age() };
+    Ok((of_text, of_attributes, end.unwrap_or(MAX_AGE)))
+}
+
+/// A copy of the cookies for one host, without what scripts may not read.
+pub fn copy_for(jar: &Jar, address: &Address) -> Result<Jar, CookieError> {
+    let mut copy = Jar::with(jar.options());
+    for cookie in jar.cookies() {
+        if cookie.is_for(address) && cookie.name().len() > 0 {
+            copy.insert(Cookie::new(Parts {
+                name: cookie.name(),
+                value: if cookie.is_http_only() { b"" } else { cookie.value() },
+                domain: cookie.domain(),
+                is_host_only: cookie.is_host_only(),
+                path: cookie.path(),
+                expires: cookie.expires(),
+                is_secure: cookie.is_secure(),
+                is_http_only: cookie.is_http_only(),
+                same_site: cookie.same_site(),
+                order: cookie.order(),
+            })?)?;
+        }
+    }
+    Ok(copy)
+}
+
+/// A jar that is saved and loaded without the cookies of the session.
+pub fn renewed(jar: &mut Jar, now: u64) -> Result<Jar, LoadError> {
+    jar.purge(now);
+    jar.end_session();
+    let mut other = Jar::with(Options::new().max_per_domain(MAX_PER_DOMAIN).refuse_when_full());
+    other.load(&jar.save())?;
+    jar.clear();
+    Ok(other)
+}
+
+pub fn is_first_line(error: LoadError) -> bool {
+    error.line() == 1 && error.kind() == LoadErrorKind::Version
+}
+
+/// Whatever is done to a jar, it holds no more cookies than it was made for.
+pub fn bounded(address: &Address, line: &[u8], cookie: Cookie, saved: &[u8], now: u64) -> usize
+    ensures { result ≤ 100 }
+{
+    let mut jar = Jar::with(Options::new().max_cookies(100));
+    let _ = jar.load(saved);
+    let _ = jar.receive(address, line, now);
+    let _ = jar.header(address, now);
+    let _ = jar.insert(cookie);
+    jar.purge(now);
+    jar.end_session();
+    jar.cookies().len()
+}
+
+/// The same of a jar that nobody gave a limit.
+pub fn bounded_by_itself(address: &Address, line: &[u8], now: u64) -> usize {
+    let mut jar = Jar::new();
+    let _ = jar.receive(address, line, now);
+    if jar.cookies().len() > MAX_COOKIES { 0 } else { jar.cookies().len() }
+}
