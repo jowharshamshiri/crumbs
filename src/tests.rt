@@ -649,6 +649,9 @@ fn a_cookie_from_parts_is_one_that_a_jar_takes() {
     let cookie = Cookie::new(Parts { domain: "A.Example", expires: Some(9), ..PARTS }).ok().unwrap();
     assert!(cookie.name() == b"id" && cookie.value() == b"1" && cookie.domain() == "a.example" && cookie.path() == "/" && cookie.is_host_only());
     assert!(cookie.expires() == Some(9) && cookie.is_secure() && cookie.is_http_only() && cookie.same_site() == SameSite::Lax && cookie.order() == 7);
+    // The address of a machine as its own Domain: the cookie goes there alone.
+    let own = Cookie::new(Parts { domain: "127.0.0.1", is_host_only: false, ..PARTS }).ok().unwrap();
+    assert!(own.is_for(&at("https://127.0.0.1/")) && !own.is_for(&at("https://1.127.0.0.1/")));
     let long_value = long(b"", MAX_NAME_VALUE - 1);
     let long_path = String::from_utf8(long(b"/", MAX_ATTRIBUTE)).ok().unwrap();
     for (parts, error) in [
@@ -665,7 +668,6 @@ fn a_cookie_from_parts_is_one_that_a_jar_takes() {
         (Parts { name: b"a\t", ..PARTS }, CookieError::Text),
         (Parts { domain: "", ..PARTS }, CookieError::Domain),
         (Parts { domain: "a;b", ..PARTS }, CookieError::Domain),
-        (Parts { domain: "127.0.0.1", is_host_only: false, ..PARTS }, CookieError::Domain),
         (Parts { domain: "com", is_host_only: false, ..PARTS }, CookieError::PublicSuffix),
         (Parts { path: "", ..PARTS }, CookieError::Path),
         (Parts { path: "a", ..PARTS }, CookieError::Path),
@@ -760,6 +762,65 @@ ip=1; Domain=[::1]; HostOnly; Path=/
     assert!(set(&mut again, "https://a.example/", b"new=1").is_ok());
     assert!(again.cookies().len() == 7 && nth(&again, 6).name() == b"new");
     assert!(again.load(b"crumbs 1\n").is_ok() && again.cookies().len() == 0 && again.load(b"crumbs 1").is_ok());
+}
+
+/// A cookie that a jar takes and that `load` refuses would cost the whole session.
+#[test]
+#[partial]
+fn whatever_is_received_is_loaded() {
+    let longest_name = long(b"", MAX_NAME_VALUE);
+    let mut longest_host = String::from_utf8(long(b"", 247)).ok().unwrap();
+    longest_host.push_str(".example");
+    let mut longest_default = String::from_utf8(long(b"/", MAX_ATTRIBUTE - 1)).ok().unwrap();
+    longest_default.push_str("/x");
+    let hosts = ["127.0.0.1", "[::1]", "[2001:DB8::7]", "[::ffff:1.2.3.4]", "a.1", "1", "1.2.3", "a.1.", "127.0.0.1.", "example.com.", "www.example.com.",
+        "localhost", "localhost.", "www.example.com", "WWW.Example.COM", "a..b", "_x.!y$&'()*+,=~.example", "xn--bcher-kva.example", &longest_host];
+    let paths = ["", "/", "/a/b", "/a;b=c; Secure/d", "/a /b", "/%2F//x", &longest_default];
+    let mut count: usize = 0;
+    for host in hosts {
+        for path in paths {
+            let plain = Address::https(host, path).unwrap();
+            let mut addresses = [plain.clone()].to_vec();
+            if let Ok(own) = plain.clone().public_suffix(host) {
+                addresses.push(own);
+            }
+            for address in addresses {
+                let mut jar = Jar::new();
+                let mut lines = [b"a=1".to_vec(), b"=a=b=; Path=/1".to_vec(), b"token; Path=/2".to_vec(), b"n=; Path=/3".to_vec(), b"t\tt=v\tv".to_vec(), b"q=\"x, y\"".to_vec(),
+                    b"\xff=\xfe".to_vec(), b"__Host-h=1; Secure; Path=/".to_vec(), b"__Http-h=1; Secure; HttpOnly".to_vec(),
+                    b"s=1; SameSite=None; Secure; Max-Age=60".to_vec(), b"e=1; SameSite=Lax; Expires=Fri, 31 Dec 9999 23:59:59 GMT".to_vec(),
+                    b"p=1; SameSite=Strict; Path=/x\ty/ z".to_vec(), long(b"l=1; Path=/", MAX_ATTRIBUTE - 1), long(b"n=", MAX_NAME_VALUE - 1),
+                    long(b"", MAX_NAME_VALUE)]
+                .to_vec();
+                let mut named = longest_name.clone();
+                named.push(b'=');
+                lines.push(named);
+                // Every end of the host as the Domain, with a dot before it and without.
+                let bytes = host.as_bytes();
+                for i in 0..bytes.len() {
+                    if i == 0 || bytes[i - 1] == b'.' || bytes[i] == b'.' {
+                        for start in [&b"d=1; Domain="[..], b"d=2; Domain=."] {
+                            let mut line = start.to_vec();
+                            line.extend_from_slice(bytes.get(i..).unwrap());
+                            lines.push(line);
+                        }
+                    }
+                }
+                for line in &lines {
+                    if jar.receive(&address, line, NOW).is_ok() {
+                        count = count.saturating_add(1);
+                    }
+                }
+                assert!(jar.cookies().len() >= 16);
+                let text = jar.save();
+                let mut again = Jar::new();
+                assert!(again.load(&text).is_ok());
+                assert!(again.save() == text);
+                assert!(again.header(&address, NOW) == jar.header(&address, NOW));
+            }
+        }
+    }
+    assert!(count > 3000);
 }
 
 #[test]

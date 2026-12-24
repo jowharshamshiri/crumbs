@@ -160,7 +160,11 @@ mutant session-end a_session_ends jar.rt 'if cookie.expires.is_some() {' 'if coo
 # Cookies from parts, and saved ones.
 mutant parts-text a_cookie_from_parts_is_one_that_a_jar_takes cookie.rt "has(parts.name, b'=') ||" ''
 mutant parts-spaces a_cookie_from_parts_is_one_that_a_jar_takes cookie.rt '|| trim(parts.value).len() != parts.value.len()' ''
-mutant parts-suffix a_cookie_from_parts_is_one_that_a_jar_takes cookie.rt 'if is_one_label(domain.as_bytes()) {' 'if false {'
+mutant parts-suffix a_cookie_from_parts_is_one_that_a_jar_takes cookie.rt 'is_one_label(domain.as_bytes())' 'false'
+mutant loaded-address whatever_is_received_is_loaded cookie.rt 'if !parts.is_host_only && is_name(domain.as_bytes()) &&' 'if !parts.is_host_only && !is_name(domain.as_bytes()) {
+            return Err(CookieError::Domain);
+        }
+        if !parts.is_host_only &&'
 mutant saved-host-only what_is_saved_is_loaded saved.rt 'out.extend_from_slice(b"; HostOnly");' ''
 mutant saved-end what_is_saved_is_loaded saved.rt 'out.extend_from_slice(at.to_string().as_bytes());' "out.push(b'0');"
 mutant loaded-options what_is_saved_is_loaded saved.rt 'jar.options = self.options;' ''

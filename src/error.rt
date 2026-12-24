@@ -17,7 +17,7 @@ pub enum CookieError {
     TooLong,
     /// Its name or value has a character that would end it, or starts or ends with a space. Only for a cookie from parts.
     Text,
-    /// Its domain is neither the host nor a parent of it, or is no host name.
+    /// Its domain is neither the host nor a parent of it, or is no host.
     Domain,
     /// Its domain is a public suffix, such as `com`.
     PublicSuffix,

@@ -140,7 +140,7 @@ pub enum LoadErrorKind { Version, Syntax, Cookie(CookieError), Repeated }
 | `Empty` | No name and no value |
 | `TooLong` | Over 4096 bytes of name and value, or a path over 1024. A longer attribute is not an error, but as if it were not there |
 | `Text` | From parts: a `;`, a `=` in the name, or spaces around the name or value |
-| `Domain` | It is not the host or a parent of it, or is no name |
+| `Domain` | It is not the host or a parent of it, or is no host |
 | `PublicSuffix` | It is a public suffix, or a part of one, and not the host itself |
 | `Path` | It is not ASCII. From parts, it also has to start with `/` |
 | `NotSecure` | `Secure`, over a connection that is not |

@@ -81,13 +81,9 @@ impl Cookie {
         }
         let mut domain = String::from(parts.domain);
         domain.make_ascii_lowercase();
-        if !parts.is_host_only {
-            if !is_name(domain.as_bytes()) {
-                return Err(CookieError::Domain);
-            }
-            if is_one_label(domain.as_bytes()) {
-                return Err(CookieError::PublicSuffix);
-            }
+        // The address of a machine may be its own Domain, and the cookie then goes to it alone.
+        if !parts.is_host_only && is_name(domain.as_bytes()) && is_one_label(domain.as_bytes()) {
+            return Err(CookieError::PublicSuffix);
         }
         let path = checked_path(parts.path.as_bytes())?;
         if parts.same_site == SameSite::None && !parts.is_secure {
