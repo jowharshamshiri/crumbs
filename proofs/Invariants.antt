@@ -1,0 +1,59 @@
+-- Copyright 2026 The crumbs contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.crumbs.crate.given use
+    address-impl-Address-default_path-given, jar-impl-Jar-header_in-given, jar-impl-Jar-least_used-given, jar-lasting-given,
+    jar-still_there-given, saved-impl-Jar-load-given, set_cookie-impl-SetCookie-parse-given, text-trim-given
+from Rattle.crumbs.specs use left
+from RattleGenerated.Prelude use Some, length, ℕ, ⊤, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub text-trim {𝓁} : text-trim-given {𝓁, _}
+text-trim = record {
+  loop-rest = λ now. ⊤;
+  loop-rest-measure = λ now. length now.rest;
+  loop-rest-2 = λ now. ⊤;
+  loop-rest-2-measure = λ now. length now.rest;
+}
+
+abbrev pub address-impl-Address-default_path {𝓁} : address-impl-Address-default_path-given {𝓁, _}
+address-impl-Address-default_path = record {
+  loop-i = λ now. now.end ≤ length now.path.now;
+}
+
+abbrev pub set_cookie-impl-SetCookie-parse {𝓁} : set_cookie-impl-SetCookie-parse-given {𝓁, _}
+set_cookie-impl-SetCookie-parse = record {
+  loop-rest = λ now. ⊤;
+  loop-rest-measure = λ now. left now.rest;
+}
+
+-- The jar holds as many cookies as before the line was written.
+abbrev pub jar-impl-Jar-header_in {𝓁} : jar-impl-Jar-header_in-given {𝓁, _}
+jar-impl-Jar-header_in = record {
+  loop-i = λ now. ⊤;
+  loop-i-2 = λ now. length now.self.old.cookies ≤ now.self.old.options.max_cookies;
+}
+
+abbrev pub jar-impl-Jar-least_used {𝓁} : jar-impl-Jar-least_used-given {𝓁, _}
+jar-impl-Jar-least_used = record {
+  loop-i = λ now. (j : ℕ) → now.found ≡ Some j → j < length now.self.now.cookies;
+}
+
+-- What is kept so far and what is still to come are no more than all were.
+abbrev pub jar-still_there {𝓁} : jar-still_there-given {𝓁, _}
+jar-still_there = record {
+  loop-cookie = λ now. length now.kept + length now.cookie-iterator ≤ length now.args.cookies;
+}
+
+abbrev pub jar-lasting {𝓁} : jar-lasting-given {𝓁, _}
+jar-lasting = record {
+  loop-cookie = λ now. length now.kept + length now.cookie-iterator ≤ length now.args.cookies;
+}
+
+abbrev pub saved-impl-Jar-load {𝓁} : saved-impl-Jar-load-given {𝓁, _}
+saved-impl-Jar-load = record {
+  loop-rest = λ now. now.jar.options.max_cookies ≡ now.self.old.options.max_cookies;
+  loop-rest-measure = λ now. left now.rest;
+}

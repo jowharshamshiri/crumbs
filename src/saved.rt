@@ -1,0 +1,145 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A jar as text, and back. The first line names the form. Each other line is a cookie, the earliest stored first:
+//!
+//! `name=value; Domain=example.com; HostOnly; Expires=1800000000; Secure; HttpOnly; SameSite=Lax; Path=/`
+//!
+//! The parts come in this order, and what the cookie does not have is left out. The path is last, since it may have a `;`.
+
+use crate::cookie::{Cookie, Parts, SameSite};
+use crate::error::{LoadError, LoadErrorKind};
+use crate::jar::Jar;
+use crate::text::split;
+
+const FIRST_LINE: &[u8] = b"crumbs 1";
+
+impl Jar {
+    /// The jar as text, for `load`: every cookie, also those that last only as long as the session.
+    ///
+    /// The text has the cookies' values, and whoever reads it can use the logins that they stand for. Keep it as a password
+    /// is kept, in a file that only its owner can read.
+    pub fn save(&self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(FIRST_LINE);
+        out.push(b'\n');
+        for cookie in &self.cookies {
+            out.extend_from_slice(&cookie.name);
+            out.push(b'=');
+            out.extend_from_slice(&cookie.value);
+            out.extend_from_slice(b"; Domain=");
+            out.extend_from_slice(cookie.domain.as_bytes());
+            if cookie.is_host_only {
+                out.extend_from_slice(b"; HostOnly");
+            }
+            if let Some(at) = cookie.expires {
+                out.extend_from_slice(b"; Expires=");
+                out.extend_from_slice(at.to_string().as_bytes());
+            }
+            if cookie.is_secure {
+                out.extend_from_slice(b"; Secure");
+            }
+            if cookie.is_http_only {
+                out.extend_from_slice(b"; HttpOnly");
+            }
+            match cookie.same_site {
+                SameSite::Strict => out.extend_from_slice(b"; SameSite=Strict"),
+                SameSite::Lax => out.extend_from_slice(b"; SameSite=Lax"),
+                SameSite::None => out.extend_from_slice(b"; SameSite=None"),
+                SameSite::Unset => {}
+            }
+            out.extend_from_slice(b"; Path=");
+            out.extend_from_slice(cookie.path.as_bytes());
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// Fills the jar with the cookies of a text that `save` wrote, in place of those that it holds. Its options stay.
+    ///
+    /// Each cookie is checked as `Cookie::new` does, and the options hold for them all: a text with more cookies than the
+    /// jar may have is refused, whatever the jar does when it is full. After an error the jar is as it was.
+    pub fn load(&mut self, saved: &[u8]) -> Result<(), LoadError>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        let mut jar = Jar::with(self.options.refuse_when_full());
+        let (first, rest) = split(saved, b'\n');
+        if first != FIRST_LINE {
+            return Err(LoadError { line: 1, kind: LoadErrorKind::Version });
+        }
+        let mut line: usize = 1;
+        let mut rest = rest;
+        while let Some(text) = rest {
+            if text.len() == 0 {
+                break;
+            }
+            line = line.saturating_add(1);
+            let (saved_cookie, others) = split(text, b'\n');
+            rest = others;
+            let Some(parts) = parts_of(saved_cookie) else {
+                return Err(LoadError { line, kind: LoadErrorKind::Syntax });
+            };
+            let cookie = match Cookie::new(parts) {
+                Ok(cookie) => cookie,
+                Err(error) => return Err(LoadError { line, kind: LoadErrorKind::Cookie(error) }),
+            };
+            if jar.place_of(&cookie).is_some() {
+                return Err(LoadError { line, kind: LoadErrorKind::Repeated });
+            }
+            if let Err(error) = jar.insert(cookie) {
+                return Err(LoadError { line, kind: LoadErrorKind::Cookie(error) });
+            }
+        }
+        jar.options = self.options;
+        *self = jar;
+        Ok(())
+    }
+}
+
+/// What a line says of a cookie, if it is written as `save` writes it.
+fn parts_of(line: &[u8]) -> Option<Parts<'_>> {
+    let (pair, rest) = split(line, b';');
+    let (name, value) = split(pair, b'=');
+    let (domain, rest) = split(rest?.strip_prefix(b" Domain=")?, b';');
+    let (is_host_only, rest) = flag(rest?, b" HostOnly;");
+    let (expires, rest) = match rest.strip_prefix(b" Expires=") {
+        Some(text) => {
+            let (number, others) = split(text, b';');
+            (Some(str::from_utf8(number).ok()?.parse::<u64>().ok()?), others?)
+        }
+        None => (None, rest),
+    };
+    let (is_secure, rest) = flag(rest, b" Secure;");
+    let (is_http_only, rest) = flag(rest, b" HttpOnly;");
+    let (is_strict, rest) = flag(rest, b" SameSite=Strict;");
+    let (is_lax, rest) = flag(rest, b" SameSite=Lax;");
+    let (is_none, rest) = flag(rest, b" SameSite=None;");
+    let same_site = match (is_strict, is_lax, is_none) {
+        (true, false, false) => SameSite::Strict,
+        (false, true, false) => SameSite::Lax,
+        (false, false, true) => SameSite::None,
+        (false, false, false) => SameSite::Unset,
+        _ => return None,
+    };
+    let path = rest.strip_prefix(b" Path=")?;
+    Some(Parts {
+        name,
+        value: value?,
+        domain: str::from_utf8(domain).ok()?,
+        is_host_only,
+        path: str::from_utf8(path).ok()?,
+        expires,
+        is_secure,
+        is_http_only,
+        same_site,
+        order: 0,
+    })
+}
+
+/// Whether `text` starts with `word`, and what follows it.
+fn flag<'a>(text: &'a [u8], word: &[u8]) -> (bool, &'a [u8]) {
+    match text.strip_prefix(word) {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    }
+}

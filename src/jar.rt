@@ -1,0 +1,426 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The jar: which cookies it stores (section 5.7), and which go with a request (section 5.8).
+
+use crate::address::Address;
+use crate::cookie::{Cookie, SameSite, checked_path, keeps_prefix};
+use crate::error::CookieError;
+use crate::set_cookie::SetCookie;
+use crate::text::{ascii, domain_matches, path_matches};
+use std::fmt::{self, Debug, Formatter};
+
+/// How many cookies a jar holds, unless its options say otherwise.
+pub const MAX_COOKIES: usize = 3000;
+
+/// How many cookies of one domain a jar holds, unless its options say otherwise.
+pub const MAX_PER_DOMAIN: usize = 50;
+
+/// How much a jar holds, and what it does when it is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub(crate) max_cookies: usize,
+    pub(crate) max_per_domain: usize,
+    pub(crate) refuses: bool,
+}
+
+impl Options {
+    /// `MAX_COOKIES`, `MAX_PER_DOMAIN`, and making room when it is full.
+    pub fn new() -> Options {
+        Options { max_cookies: MAX_COOKIES, max_per_domain: MAX_PER_DOMAIN, refuses: false }
+    }
+
+    pub fn max_cookies(self, count: usize) -> Options
+        ensures { result.max_cookies ≡ count }
+    {
+        Options { max_cookies: count, ..self }
+    }
+
+    /// The most cookies that have the same domain.
+    pub fn max_per_domain(self, count: usize) -> Options
+        ensures { result.max_cookies ≡ self.max_cookies }
+    {
+        Options { max_per_domain: count, ..self }
+    }
+
+    /// A full jar refuses a new cookie, rather than drop another for it.
+    pub fn refuse_when_full(self) -> Options
+        ensures { result.max_cookies ≡ self.max_cookies }
+    {
+        Options { refuses: true, ..self }
+    }
+}
+
+/// Who makes a request, for a program that shows pages of several sites. SameSite depends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Context {
+    /// The program itself, or a page of the site that the request goes to.
+    SameSite,
+    /// A page of another site, and the user goes where the request goes. The method is safe if it is GET, HEAD, OPTIONS
+    /// or TRACE.
+    CrossSiteNavigation { is_safe: bool },
+    /// A page of another site, for a part of itself.
+    CrossSite,
+    /// A script reads or sets the cookies of its page. It is of the same site if the page and all those that it is in are.
+    Script { is_same_site: bool },
+}
+
+impl Context {
+    fn is_script(self) -> bool {
+        match self {
+            Context::Script { is_same_site: _ } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether what is received here may be other than SameSite=None (section 5.7, step 18).
+    fn sets(self) -> bool {
+        match self {
+            Context::SameSite => true,
+            Context::CrossSiteNavigation { is_safe: _ } => true,
+            Context::CrossSite => false,
+            Context::Script { is_same_site } => is_same_site,
+        }
+    }
+
+    /// Whether a cookie of this SameSite goes along (section 5.8.3, step 3).
+    fn sends(self, same_site: SameSite) -> bool {
+        match self {
+            Context::SameSite => true,
+            Context::Script { is_same_site: true } => true,
+            Context::CrossSiteNavigation { is_safe: true } => same_site != SameSite::Strict,
+            _ => same_site == SameSite::None,
+        }
+    }
+}
+
+/// The cookies of one user or program.
+///
+/// It holds no more than its options say. When it is full it makes room as the standard says: a new cookie of a domain that
+/// has all it may have takes the place of one of that domain, one without Secure before the others; else the new
+/// one takes the place of any. Each time it is the one that was not received or sent for the longest.
+#[derive(Clone, Drop)]
+pub struct Jar {
+    /// The earliest stored first.
+    pub(crate) cookies: Vec<Cookie>,
+    pub(crate) options: Options,
+    pub(crate) next_order: u64,
+    /// How many times cookies were received or asked for.
+    pub(crate) uses: u64,
+    ghost bounded: { length cookies ≤ options.max_cookies },
+}
+
+impl Jar {
+    /// An empty jar.
+    pub fn new() -> Jar {
+        Jar::with(Options::new())
+    }
+
+    /// An empty jar that holds as much as `options` say.
+    pub fn with(options: Options) -> Jar
+        ensures { result.options ≡ options }
+    {
+        Jar { cookies: Vec::new(), options, next_order: 0, uses: 0 }
+    }
+
+    pub fn options(&self) -> Options
+        ensures { result ≡ self.now.options }
+    {
+        self.options
+    }
+
+    /// Takes the value of one `Set-Cookie` field of the response to a request that the program itself made to `from`.
+    /// After a redirect, `from` is the address that sent this response.
+    ///
+    /// An error says why the jar did not take the cookie. The response is no worse for it, so a client can go on. A cookie that
+    /// is already over deletes the one that it would replace.
+    pub fn receive(&mut self, from: &Address, set_cookie: &[u8], now: u64) -> Result<(), CookieError>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        self.receive_in(from, set_cookie, now, Context::SameSite)
+    }
+
+    /// The value of the `Cookie` field for a request that the program itself makes to `to`, or None if it needs none.
+    /// Cookies with longer paths come first, then those stored earlier.
+    pub fn header(&mut self, to: &Address, now: u64) -> Option<Vec<u8>>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        self.header_in(to, now, Context::SameSite)
+    }
+
+    /// Does as `receive`, for a request made in `context`.
+    pub fn receive_in(&mut self, from: &Address, set_cookie: &[u8], now: u64, context: Context) -> Result<(), CookieError>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        let line = SetCookie::parse(set_cookie)?;
+        let cookie = received(line, from, now, context)?;
+        self.purge(now);
+        if !cookie.is_secure && !from.is_secure() && self.has_secure_like(&cookie) {
+            return Err(CookieError::Shadows);
+        }
+        if cookie.is_gone(now) { self.delete(&cookie, context.is_script()) } else { self.put(cookie, context.is_script()) }
+    }
+
+    /// Does as `header`, for a request made in `context`.
+    pub fn header_in(&mut self, to: &Address, now: u64, context: Context) -> Option<Vec<u8>>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        self.purge(now);
+        self.uses = self.uses.saturating_add(1);
+        // The path's length, from the longest, and the cookie's place.
+        let mut chosen: Vec<(usize, usize)> = Vec::new();
+        for i in 0..self.cookies.len() {
+            let cookie = &self.cookies[i];
+            if cookie.reaches(to) && context.sends(cookie.same_site) && !(cookie.is_http_only && context.is_script()) {
+                chosen.push((usize::MAX - cookie.path.len(), i));
+            }
+        }
+        chosen.sort_unstable();
+        let mut line: Vec<u8> = Vec::new();
+        let mut is_first = true;
+        for (_, i) in chosen {
+            if let Some(cookie) = self.cookies.get_mut(i) {
+                cookie.used = self.uses;
+                if !is_first {
+                    line.extend_from_slice(b"; ");
+                }
+                is_first = false;
+                if cookie.name.len() > 0 {
+                    line.extend_from_slice(&cookie.name);
+                    line.push(b'=');
+                }
+                line.extend_from_slice(&cookie.value);
+            }
+        }
+        if is_first { None } else { Some(line) }
+    }
+
+    /// The cookies that it holds, the earliest stored first. Some may be over: `purge` first drops those.
+    pub fn cookies(&self) -> &[Cookie]
+        ensures { length result.now ≤ self.now.options.max_cookies }
+    {
+        &self.cookies
+    }
+
+    /// Stores a cookie that comes from elsewhere, such as the caller's own file. It replaces one of the same name, domain and
+    /// path, and takes its place; else it comes after all the others, and gets a larger `order` if its own is too small for
+    /// that.
+    pub fn insert(&mut self, cookie: Cookie) -> Result<(), CookieError>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        self.put(cookie, false)
+    }
+
+    /// Drops the cookies that are over at `now`. `receive` and `header` do so themselves.
+    pub fn purge(&mut self, now: u64)
+        ensures { self.new.options ≡ self.old.options }
+    {
+        let cookies = std::mem::replace(&mut self.cookies, Vec::new());
+        self.cookies = still_there(cookies, now);
+    }
+
+    /// Drops the cookies that last only as long as the session, those without an end. A browser does so when it closes; a
+    /// client that keeps a login does not.
+    pub fn end_session(&mut self)
+        ensures { self.new.options ≡ self.old.options }
+    {
+        let cookies = std::mem::replace(&mut self.cookies, Vec::new());
+        self.cookies = lasting(cookies);
+    }
+
+    /// Drops every cookie.
+    pub fn clear(&mut self)
+        ensures { self.new.options ≡ self.old.options }
+    {
+        self.cookies = Vec::new();
+    }
+
+    /// Whether a Secure cookie is there that this one, which came over no secure connection, would hide (section 5.7, step
+    /// 16).
+    fn has_secure_like(&self, cookie: &Cookie) -> bool {
+        let domain = cookie.domain.as_bytes();
+        for old in &self.cookies {
+            let its_domain = old.domain.as_bytes();
+            if old.is_secure && old.name == cookie.name
+                && (domain_matches(its_domain, domain) || domain_matches(domain, its_domain))
+                && path_matches(cookie.path.as_bytes(), old.path.as_bytes())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Where the cookie is that this one replaces.
+    pub(crate) fn place_of(&self, cookie: &Cookie) -> Option<usize>
+        ensures { (i : ℕ) → result ≡ Some i → i < length self.now.cookies }
+    {
+        for i in 0..self.cookies.len() {
+            if self.cookies[i].is_same(cookie) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Deletes the cookie that this one, which is already over, would replace.
+    fn delete(&mut self, cookie: &Cookie, is_script: bool) -> Result<(), CookieError>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        if let Some(i) = self.place_of(cookie) {
+            if self.cookies[i].is_http_only && is_script {
+                return Err(CookieError::HttpOnly);
+            }
+            self.cookies.remove(i);
+        }
+        Ok(())
+    }
+
+    /// Stores a cookie, in the place of the one that it replaces or after the others.
+    fn put(&mut self, mut cookie: Cookie, is_script: bool) -> Result<(), CookieError>
+        ensures { self.new.options ≡ self.old.options }
+    {
+        self.uses = self.uses.saturating_add(1);
+        cookie.used = self.uses;
+        if let Some(i) = self.place_of(&cookie) {
+            if self.cookies[i].is_http_only && is_script {
+                return Err(CookieError::HttpOnly);
+            }
+            cookie.order = self.cookies[i].order;
+            self.cookies[i] = cookie;
+            return Ok(());
+        }
+        self.make_room(&cookie)?;
+        if cookie.order < self.next_order {
+            cookie.order = self.next_order;
+        }
+        self.next_order = cookie.order.saturating_add(1);
+        self.cookies.push(cookie);
+        Ok(())
+    }
+
+    /// Makes room for a cookie that replaces none, or says that there is none.
+    fn make_room(&mut self, cookie: &Cookie) -> Result<(), CookieError>
+        ensures options { self.new.options ≡ self.old.options }
+        ensures room { (x : _) → result ≡ Ok x → length self.new.cookies < self.new.options.max_cookies }
+    {
+        if self.options.max_cookies == 0 || self.options.max_per_domain == 0 {
+            return Err(CookieError::Full);
+        }
+        let mut count: usize = 0;
+        for other in &self.cookies {
+            if other.domain == cookie.domain {
+                count = count.saturating_add(1);
+            }
+        }
+        let is_domain_full = count >= self.options.max_per_domain;
+        if !is_domain_full && self.cookies.len() < self.options.max_cookies {
+            return Ok(());
+        }
+        if self.options.refuses {
+            return Err(CookieError::Full);
+        }
+        let domain = if is_domain_full { Some(cookie.domain.as_str()) } else { None };
+        match self.least_used(domain) {
+            Some(i) => {
+                self.cookies.remove(i);
+                Ok(())
+            }
+            None => Err(CookieError::Full),
+        }
+    }
+
+    /// The cookie to drop for another: of `domain`, one without Secure before the others, or else of all; and of those the one
+    /// that was used the longest ago.
+    fn least_used(&self, domain: Option<&str>) -> Option<usize>
+        ensures { (i : ℕ) → result ≡ Some i → i < length self.now.cookies }
+    {
+        let mut found: Option<usize> = None;
+        let mut best: (bool, u64) = (true, u64::MAX);
+        for i in 0..self.cookies.len() {
+            let cookie = &self.cookies[i];
+            let (is_candidate, is_kept_longer) = match domain {
+                Some(domain) => (cookie.domain.as_str() == domain, cookie.is_secure),
+                None => (true, false),
+            };
+            let key = (is_kept_longer, cookie.used);
+            if is_candidate && (found.is_none() || key < best) {
+                found = Some(i);
+                best = key;
+            }
+        }
+        found
+    }
+}
+
+/// Shows how many cookies there are, and nothing of them.
+impl Debug for Jar {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Jar").field("count", &self.cookies.len()).field("options", &self.options).finish()
+    }
+}
+
+/// The cookies that are not over at `now`.
+fn still_there(cookies: Vec<Cookie>, now: u64) -> Vec<Cookie>
+    ensures { length result ≤ length cookies }
+{
+    let mut kept: Vec<Cookie> = Vec::new();
+    for cookie in cookies {
+        if !cookie.is_gone(now) {
+            kept.push(cookie);
+        }
+    }
+    kept
+}
+
+/// The cookies that have an end of their own.
+fn lasting(cookies: Vec<Cookie>) -> Vec<Cookie>
+    ensures { length result ≤ length cookies }
+{
+    let mut kept: Vec<Cookie> = Vec::new();
+    for cookie in cookies {
+        if cookie.expires.is_some() {
+            kept.push(cookie);
+        }
+    }
+    kept
+}
+
+/// The cookie that a line from `from` makes, but for what depends on the jar (section 5.7, steps 6 to 22).
+fn received(line: SetCookie, from: &Address, now: u64, context: Context) -> Result<Cookie, CookieError> {
+    let host = from.host().as_bytes();
+    let expires = line.end(now);
+    let is_whole_path = line.path.as_slice() == b"/";
+    let SetCookie { name, value, domain, path, expires: _, max_age: _, is_secure, is_http_only, same_site } = line;
+    let (domain, is_host_only) = if domain.len() == 0 {
+        (String::from(from.host()), true)
+    } else if !domain_matches(host, &domain) {
+        return Err(CookieError::Domain);
+    } else if from.is_public(&domain) {
+        // A host that is a public suffix may set a cookie for itself alone.
+        if domain.as_slice() != host {
+            return Err(CookieError::PublicSuffix);
+        }
+        (String::from(from.host()), true)
+    } else {
+        (ascii(&domain).ok_or(CookieError::Domain)?, false)
+    };
+    let path = if path.len() == 0 {
+        from.default_path().ok_or(CookieError::TooLong)?
+    } else {
+        checked_path(&path)?
+    };
+    if is_secure && !from.is_secure() {
+        return Err(CookieError::NotSecure);
+    }
+    if is_http_only && context.is_script() {
+        return Err(CookieError::HttpOnly);
+    }
+    if (same_site == SameSite::None && !is_secure) || (same_site != SameSite::None && !context.sets()) {
+        return Err(CookieError::SameSite);
+    }
+    if !keeps_prefix(&name, &value, is_secure, is_http_only, is_host_only && is_whole_path) {
+        return Err(CookieError::Prefix);
+    }
+    Ok(Cookie { name, value, domain, is_host_only, path, expires, is_secure, is_http_only, same_site, order: 0, used: 0 })
+}

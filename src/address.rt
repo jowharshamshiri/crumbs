@@ -1,0 +1,109 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What cookies need to know of a request's URL.
+
+use crate::error::AddressError;
+use crate::set_cookie::MAX_ATTRIBUTE;
+use crate::text::{has_control, is_host, is_name, is_one_label, is_under, split};
+
+/// Where a request goes: whether the connection is secure, the host, and the path.
+///
+/// The host is as it stands in the URL: ASCII, so a name with other letters in its Punycode form, an IPv6 address in its
+/// brackets, and no port. Its case does not matter. The path starts with `/`, or is empty for `/`; what follows a `?` or a
+/// `#` in it is left out.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Address {
+    is_secure: bool,
+    host: String,
+    path: String,
+    /// The length of the host's public suffix, if the caller gave it.
+    suffix: Option<usize>,
+}
+
+impl Address {
+    /// An address over a connection that the program holds secure: `https`, `wss`, or a localhost that it trusts.
+    pub fn https(host: &str, path: &str) -> Result<Address, AddressError> {
+        address(true, host, path)
+    }
+
+    /// An address over any other connection. It gets no Secure cookies, and can set none.
+    pub fn http(host: &str, path: &str) -> Result<Address, AddressError> {
+        address(false, host, path)
+    }
+
+    /// The same address, with the public suffix of its host by the caller's list: `co.uk` for `shop.example.co.uk`. The
+    /// host itself may be one, as `github.io` is. An IP address has none.
+    ///
+    /// The jar then refuses a cookie whose Domain is that suffix or a part of it, and sends none that has such a domain.
+    pub fn public_suffix(self, suffix: &str) -> Result<Address, AddressError> {
+        let mut suffix = String::from(suffix);
+        suffix.make_ascii_lowercase();
+        let name = self.host.as_bytes();
+        if !is_name(name) || !(name == suffix.as_bytes() || is_under(name, suffix.as_bytes())) {
+            return Err(AddressError::PublicSuffix);
+        }
+        let Address { is_secure, host, path, suffix: _ } = self;
+        Ok(Address { is_secure, host, path, suffix: Some(suffix.len()) })
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.is_secure
+    }
+
+    /// The host, in lower case.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The path, without a query.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether `domain`, which is the host or a parent of it, belongs to nobody alone: it is no longer than the host's
+    /// public suffix or, if the caller gave none, has one label.
+    pub(crate) fn is_public(&self, domain: &[u8]) -> bool {
+        match self.suffix {
+            Some(length) => domain.len() <= length,
+            None => is_one_label(domain),
+        }
+    }
+
+    /// The path that a cookie without one gets (section 5.1.4), if it is not too long for a cookie.
+    pub(crate) fn default_path(&self) -> Option<String> {
+        let path = self.path.as_bytes();
+        let mut end: usize = 0;
+        for i in 0..path.len() {
+            if path[i] == b'/' {
+                end = i;
+            }
+        }
+        if end == 0 {
+            return Some(String::from("/"));
+        }
+        if end > MAX_ATTRIBUTE {
+            return None;
+        }
+        crate::text::ascii(&path[..end])
+    }
+}
+
+fn address(is_secure: bool, host: &str, path: &str) -> Result<Address, AddressError> {
+    if !is_host(host.as_bytes()) {
+        return Err(AddressError::Host);
+    }
+    let mut host = String::from(host);
+    host.make_ascii_lowercase();
+    let (path, _) = split(path.as_bytes(), b'?');
+    let (path, _) = split(path, b'#');
+    if has_control(path) || crate::text::has(path, b'\t') {
+        return Err(AddressError::Path);
+    }
+    let path = match path.first() {
+        Some(b'/') => crate::text::ascii(path).ok_or(AddressError::Path)?,
+        Some(_) => return Err(AddressError::Path),
+        None => String::from("/"),
+    };
+    Ok(Address { is_secure, host, path, suffix: None })
+}

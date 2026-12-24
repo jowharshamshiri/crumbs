@@ -1,0 +1,11 @@
+-- Copyright 2026 The crumbs contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How much of a text is left to read: nothing, or a rest that may be empty.
+
+from RattleGenerated.Prelude use List, None, Option, Some, length, ℕ, ◌+◌
+from RattleOwnership.References use RefValue
+
+abbrev pub left : Option (RefValue (List ℕ)) → ℕ
+left None = 0
+left (Some rest) = length rest.now + 1

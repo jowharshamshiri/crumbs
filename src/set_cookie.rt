@@ -1,0 +1,211 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading a `Set-Cookie` line (section 5.6).
+
+use crate::cookie::SameSite;
+use crate::error::CookieError;
+use crate::text::{has_control, split, trim};
+use almanac::Moment;
+use std::fmt::{self, Debug, Formatter};
+
+/// The longest that a cookie's name and value may be together, in bytes.
+pub const MAX_NAME_VALUE: usize = 4096;
+
+/// The longest that an attribute's value may be, in bytes. A longer one is as if it were not there.
+pub const MAX_ATTRIBUTE: usize = 1024;
+
+/// The longest that a cookie may be kept, in seconds: 400 days.
+pub const MAX_AGE: u64 = 34_560_000;
+
+/// A `Set-Cookie` line as it stands, before a jar decides over it. Of an attribute that is there twice, the last counts.
+#[derive(Clone, Drop)]
+pub struct SetCookie {
+    pub(crate) name: Vec<u8>,
+    pub(crate) value: Vec<u8>,
+    pub(crate) domain: Vec<u8>,
+    pub(crate) path: Vec<u8>,
+    pub(crate) expires: Option<u64>,
+    pub(crate) max_age: Option<u64>,
+    pub(crate) is_secure: bool,
+    pub(crate) is_http_only: bool,
+    pub(crate) same_site: SameSite,
+}
+
+impl SetCookie {
+    /// Reads the value of a `Set-Cookie` field. What it does not understand in the attributes it leaves out, as the
+    /// standard says.
+    pub fn parse(line: &[u8]) -> Result<SetCookie, CookieError> {
+        if has_control(line) {
+            return Err(CookieError::Control);
+        }
+        let (pair, attributes) = split(line, b';');
+        let (name, value) = match split(pair, b'=') {
+            (name, Some(value)) => (trim(name), trim(value)),
+            (value, None) => (&line[..0], trim(value)),
+        };
+        if name.len() > MAX_NAME_VALUE || value.len() > MAX_NAME_VALUE - name.len() {
+            return Err(CookieError::TooLong);
+        }
+        if name.len() == 0 && value.len() == 0 {
+            return Err(CookieError::Empty);
+        }
+        let mut cookie = SetCookie {
+            name: name.to_vec(),
+            value: value.to_vec(),
+            domain: Vec::new(),
+            path: Vec::new(),
+            expires: None,
+            max_age: None,
+            is_secure: false,
+            is_http_only: false,
+            same_site: SameSite::Unset,
+        };
+        let mut rest = attributes;
+        while let Some(text) = rest {
+            let (attribute, others) = split(text, b';');
+            rest = others;
+            let (key, value) = match split(attribute, b'=') {
+                (key, Some(value)) => (trim(key), trim(value)),
+                (key, None) => (trim(key), &line[..0]),
+            };
+            if value.len() <= MAX_ATTRIBUTE {
+                cookie.take(key, value);
+            }
+        }
+        Ok(cookie)
+    }
+
+    /// Takes one attribute.
+    fn take(&mut self, key: &[u8], value: &[u8]) {
+        if key.eq_ignore_ascii_case(b"expires") {
+            if let Ok(moment) = Moment::parse_cookie(value) {
+                // A time before 1970 has passed, as its start has.
+                self.expires = Some(u64::try_from(moment.unix_seconds()).unwrap_or(0));
+            }
+        } else if key.eq_ignore_ascii_case(b"max-age") {
+            if let Some(age) = seconds(value) {
+                self.max_age = Some(age);
+            }
+        } else if key.eq_ignore_ascii_case(b"domain") {
+            // A dot before the domain does not count. A dot alone stays, since it is no domain.
+            let mut domain = match value {
+                [b'.', rest @ ..] if rest.len() > 0 => rest.to_vec(),
+                _ => value.to_vec(),
+            };
+            domain.make_ascii_lowercase();
+            self.domain = domain;
+        } else if key.eq_ignore_ascii_case(b"path") {
+            self.path = if value.first() == Some(&b'/') { value.to_vec() } else { Vec::new() };
+        } else if key.eq_ignore_ascii_case(b"secure") {
+            self.is_secure = true;
+        } else if key.eq_ignore_ascii_case(b"httponly") {
+            self.is_http_only = true;
+        } else if key.eq_ignore_ascii_case(b"samesite") {
+            self.same_site = if value.eq_ignore_ascii_case(b"none") {
+                SameSite::None
+            } else if value.eq_ignore_ascii_case(b"strict") {
+                SameSite::Strict
+            } else if value.eq_ignore_ascii_case(b"lax") {
+                SameSite::Lax
+            } else {
+                SameSite::Unset
+            };
+        }
+    }
+
+    /// The name, or nothing for a line such as `text`, which has only a value.
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    /// The Domain, in lower case and without a dot before it. None if there is none or it is empty.
+    pub fn domain(&self) -> Option<&[u8]> {
+        if self.domain.len() > 0 { Some(&self.domain) } else { None }
+    }
+
+    /// The Path. None if there is none or it does not start with `/`: the cookie then gets the path of the request, up to its
+    /// last `/`.
+    pub fn path(&self) -> Option<&[u8]> {
+        if self.path.len() > 0 { Some(&self.path) } else { None }
+    }
+
+    /// The time in Expires, in seconds since 1970, and 0 for one before that. None if there is none that can be read.
+    pub fn expires(&self) -> Option<u64> {
+        self.expires
+    }
+
+    /// Max-Age in seconds, from 0 to `MAX_AGE`: less than nothing counts as 0. It goes before Expires.
+    pub fn max_age(&self) -> Option<u64> {
+        self.max_age
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.is_secure
+    }
+
+    pub fn is_http_only(&self) -> bool {
+        self.is_http_only
+    }
+
+    pub fn same_site(&self) -> SameSite {
+        self.same_site
+    }
+
+    /// When the cookie is gone, if it is received at `now`: Max-Age before Expires, and never later than `MAX_AGE` from now.
+    pub(crate) fn end(&self, now: u64) -> Option<u64> {
+        let latest = now.saturating_add(MAX_AGE);
+        match (self.max_age, self.expires) {
+            (Some(0), _) => Some(0),
+            (Some(age), _) => Some(now.saturating_add(age)),
+            (None, Some(at)) => Some(if at > latest { latest } else { at }),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Max-Age's seconds, at most `MAX_AGE`, and 0 for a number below it. None if `text` is no whole number.
+fn seconds(text: &[u8]) -> Option<u64> {
+    let (is_negative, digits) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        _ => (false, text),
+    };
+    if digits.len() == 0 {
+        return None;
+    }
+    let mut total: u64 = 0;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        total = total.saturating_mul(10).saturating_add(u64::from(digit.wrapping_sub(b'0')));
+    }
+    Some(if is_negative {
+        0
+    } else if total > MAX_AGE {
+        MAX_AGE
+    } else {
+        total
+    })
+}
+
+/// Shows all but the value, of which it shows only the length.
+impl Debug for SetCookie {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetCookie")
+            .field("name", &String::from_utf8_lossy(&self.name))
+            .field("value_length", &self.value.len())
+            .field("domain", &String::from_utf8_lossy(&self.domain))
+            .field("path", &String::from_utf8_lossy(&self.path))
+            .field("expires", &self.expires)
+            .field("max_age", &self.max_age)
+            .field("is_secure", &self.is_secure)
+            .field("is_http_only", &self.is_http_only)
+            .field("same_site", &self.same_site)
+            .finish()
+    }
+}

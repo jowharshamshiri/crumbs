@@ -1,0 +1,127 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Why a cookie, an address or a saved jar is refused. No error holds any of the input.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// Why a cookie is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CookieError {
+    /// It has a control character other than a tab.
+    Control,
+    /// It has neither a name nor a value.
+    Empty,
+    /// Its name and value are longer than `MAX_NAME_VALUE` together, or its path is longer than `MAX_ATTRIBUTE`.
+    TooLong,
+    /// Its name or value has a character that would end it, or starts or ends with a space. Only for a cookie from parts.
+    Text,
+    /// Its domain is neither the host nor a parent of it, or is no host name.
+    Domain,
+    /// Its domain is a public suffix, such as `com`.
+    PublicSuffix,
+    /// Its path has a character that is not ASCII, or does not start with `/`.
+    Path,
+    /// It is Secure, and the connection is not.
+    NotSecure,
+    /// It is HttpOnly, or would replace one that is, and a script sets it.
+    HttpOnly,
+    /// Its SameSite does not let this request set it, or is None without Secure.
+    SameSite,
+    /// Its name starts with a prefix such as `__Host-` and it does not have what the prefix promises.
+    Prefix,
+    /// It comes over a connection that is not secure, and a Secure cookie of its name is there.
+    Shadows,
+    /// The jar is full, and its options say to refuse.
+    Full,
+}
+
+impl Display for CookieError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CookieError::Control => "the cookie has a control character",
+            CookieError::Empty => "the cookie has no name and no value",
+            CookieError::TooLong => "the cookie is too long",
+            CookieError::Text => "the cookie's name or value cannot be sent as it is",
+            CookieError::Domain => "the cookie's domain is not the host or a parent of it",
+            CookieError::PublicSuffix => "the cookie's domain is a public suffix",
+            CookieError::Path => "the cookie's path is no path of a URL",
+            CookieError::NotSecure => "a Secure cookie needs a secure connection",
+            CookieError::HttpOnly => "a script may not set an HttpOnly cookie",
+            CookieError::SameSite => "the cookie's SameSite does not allow this",
+            CookieError::Prefix => "the cookie does not have what its name's prefix promises",
+            CookieError::Shadows => "the cookie would hide a Secure one",
+            CookieError::Full => "the jar is full",
+        })
+    }
+}
+
+impl Error for CookieError {}
+
+/// Why an address is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressError {
+    /// The host is empty, longer than 255 bytes, or has a character that no host has, such as `/`, `:` or one that is
+    /// not ASCII.
+    Host,
+    /// The path does not start with `/`, or has a character that is not ASCII or a control character.
+    Path,
+    /// The public suffix is not the end of the host, by whole labels.
+    PublicSuffix,
+}
+
+impl Display for AddressError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AddressError::Host => "the host is no host of a URL",
+            AddressError::Path => "the path is no path of a URL",
+            AddressError::PublicSuffix => "the public suffix is not the end of the host",
+        })
+    }
+}
+
+impl Error for AddressError {}
+
+/// Why a text is no saved jar, and the line, counted from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadError {
+    pub(crate) line: usize,
+    pub(crate) kind: LoadErrorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadErrorKind {
+    /// The first line is not the one that `Jar::save` writes.
+    Version,
+    /// The line is not written as `Jar::save` writes a cookie.
+    Syntax,
+    /// The cookie is one that no jar takes, or has no room in this one.
+    Cookie(CookieError),
+    /// An earlier line has a cookie of the same name, domain and path.
+    Repeated,
+}
+
+impl LoadError {
+    pub fn line(self) -> usize {
+        self.line
+    }
+
+    pub fn kind(self) -> LoadErrorKind {
+        self.kind
+    }
+}
+
+impl Display for LoadError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "line {} of the saved cookies: ", self.line)?;
+        match self.kind {
+            LoadErrorKind::Version => f.write_str("the text is not one that this version saved"),
+            LoadErrorKind::Syntax => f.write_str("the line is not as it was saved"),
+            LoadErrorKind::Cookie(error) => Display::fmt(&error, f),
+            LoadErrorKind::Repeated => f.write_str("the cookie is there twice"),
+        }
+    }
+}
+
+impl Error for LoadError {}

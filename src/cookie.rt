@@ -1,0 +1,234 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A cookie as a jar keeps it.
+
+use crate::address::Address;
+use crate::error::CookieError;
+use crate::set_cookie::{MAX_ATTRIBUTE, MAX_NAME_VALUE};
+use crate::text::{ascii, domain_matches, has, has_control, has_prefix, is_host, is_name, is_one_label, path_matches, trim};
+use std::fmt::{self, Debug, Formatter};
+
+/// Whether a cookie goes with the requests that another site makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SameSite {
+    /// With none of them.
+    Strict,
+    /// Only when the user goes to the cookie's site, by a link for example.
+    Lax,
+    /// With all of them.
+    None,
+    /// The cookie does not say, or says something unknown. It is treated as `Lax`.
+    Unset,
+}
+
+/// What a cookie is made of, for one that comes from a store of the caller's own. `Cookie::new` checks it.
+#[derive(Clone, Copy)]
+pub struct Parts<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+    /// The host that set it, or the Domain that it gave.
+    pub domain: &'a str,
+    /// Whether it goes only to that very host, as a cookie without a Domain does.
+    pub is_host_only: bool,
+    pub path: &'a str,
+    /// When it is gone, in seconds since 1970. None for one that lasts as long as the session.
+    pub expires: Option<u64>,
+    pub is_secure: bool,
+    pub is_http_only: bool,
+    pub same_site: SameSite,
+    /// Its place among the cookies stored: the earlier has the smaller number.
+    pub order: u64,
+}
+
+/// A cookie that a jar has or can take.
+#[derive(Clone, Drop)]
+pub struct Cookie {
+    pub(crate) name: Vec<u8>,
+    pub(crate) value: Vec<u8>,
+    pub(crate) domain: String,
+    pub(crate) is_host_only: bool,
+    pub(crate) path: String,
+    pub(crate) expires: Option<u64>,
+    pub(crate) is_secure: bool,
+    pub(crate) is_http_only: bool,
+    pub(crate) same_site: SameSite,
+    pub(crate) order: u64,
+    /// The jar's count when it was last received or sent.
+    pub(crate) used: u64,
+}
+
+impl Cookie {
+    /// The cookie of these parts, if a jar could have received it. Nothing here tells that the domain is a public suffix of
+    /// more than one label: the jar sends no such cookie to an address that names its suffix.
+    pub fn new(parts: Parts<'_>) -> Result<Cookie, CookieError> {
+        if has_control(parts.name) || has_control(parts.value) {
+            return Err(CookieError::Control);
+        }
+        if parts.name.len() == 0 && parts.value.len() == 0 {
+            return Err(CookieError::Empty);
+        }
+        if parts.name.len() > MAX_NAME_VALUE || parts.value.len() > MAX_NAME_VALUE - parts.name.len() {
+            return Err(CookieError::TooLong);
+        }
+        if has(parts.name, b';') || has(parts.name, b'=') || has(parts.value, b';')
+            || trim(parts.name).len() != parts.name.len() || trim(parts.value).len() != parts.value.len()
+        {
+            return Err(CookieError::Text);
+        }
+        if !is_host(parts.domain.as_bytes()) {
+            return Err(CookieError::Domain);
+        }
+        let mut domain = String::from(parts.domain);
+        domain.make_ascii_lowercase();
+        if !parts.is_host_only {
+            if !is_name(domain.as_bytes()) {
+                return Err(CookieError::Domain);
+            }
+            if is_one_label(domain.as_bytes()) {
+                return Err(CookieError::PublicSuffix);
+            }
+        }
+        let path = checked_path(parts.path.as_bytes())?;
+        if parts.same_site == SameSite::None && !parts.is_secure {
+            return Err(CookieError::SameSite);
+        }
+        let is_whole = parts.is_host_only && path.as_bytes() == b"/";
+        if !keeps_prefix(parts.name, parts.value, parts.is_secure, parts.is_http_only, is_whole) {
+            return Err(CookieError::Prefix);
+        }
+        Ok(Cookie {
+            name: parts.name.to_vec(),
+            value: parts.value.to_vec(),
+            domain,
+            is_host_only: parts.is_host_only,
+            path,
+            expires: parts.expires,
+            is_secure: parts.is_secure,
+            is_http_only: parts.is_http_only,
+            same_site: parts.same_site,
+            order: parts.order,
+            used: 0,
+        })
+    }
+
+    /// The name, or nothing for a cookie that is only a value.
+    pub fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    /// The host that set it, or the Domain that it gave, in lower case.
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Whether it goes only to the host that set it, and to no name under it.
+    pub fn is_host_only(&self) -> bool {
+        self.is_host_only
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// When it is gone, in seconds since 1970. None for one that lasts as long as the session.
+    pub fn expires(&self) -> Option<u64> {
+        self.expires
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.is_secure
+    }
+
+    pub fn is_http_only(&self) -> bool {
+        self.is_http_only
+    }
+
+    pub fn same_site(&self) -> SameSite {
+        self.same_site
+    }
+
+    /// Its place among the cookies stored: the earlier has the smaller number.
+    pub fn order(&self) -> u64 {
+        self.order
+    }
+
+    /// Whether the cookie is for the host of `address`, whatever the path and the connection.
+    pub fn is_for(&self, address: &Address) -> bool {
+        let host = address.host().as_bytes();
+        let domain = self.domain.as_bytes();
+        if self.is_host_only { host == domain } else { domain_matches(host, domain) && !address.is_public(domain) }
+    }
+
+    /// Whether a request to `address` gets the cookie, but for SameSite and HttpOnly.
+    pub(crate) fn reaches(&self, address: &Address) -> bool {
+        self.is_for(address) && path_matches(address.path().as_bytes(), self.path.as_bytes())
+            && (!self.is_secure || address.is_secure())
+    }
+
+    /// Whether the two take each other's place in a jar.
+    pub(crate) fn is_same(&self, other: &Cookie) -> bool {
+        self.name == other.name && self.domain == other.domain && self.is_host_only == other.is_host_only
+            && self.path == other.path
+    }
+
+    pub(crate) fn is_gone(&self, now: u64) -> bool {
+        match self.expires {
+            Some(at) => at <= now,
+            None => false,
+        }
+    }
+}
+
+/// A cookie's path, if it can be one.
+pub(crate) fn checked_path(path: &[u8]) -> Result<String, CookieError> {
+    if path.len() > MAX_ATTRIBUTE {
+        return Err(CookieError::TooLong);
+    }
+    if has_control(path) {
+        return Err(CookieError::Control);
+    }
+    if path.first() != Some(&b'/') {
+        return Err(CookieError::Path);
+    }
+    ascii(path).ok_or(CookieError::Path)
+}
+
+/// Whether a cookie has what the prefix of its name promises (section 5.7, steps 20 to 22, and the prefixes for HTTP). One
+/// without a name may not look as if it had such a prefix. `is_whole`: it is host-only, and its Path is `/`.
+pub(crate) fn keeps_prefix(name: &[u8], value: &[u8], is_secure: bool, is_http_only: bool, is_whole: bool) -> bool {
+    if name.len() == 0 {
+        return !(has_prefix(value, b"__Secure-") || has_prefix(value, b"__Host-") || has_prefix(value, b"__Http-"));
+    }
+    if has_prefix(name, b"__Host-Http-") {
+        return is_secure && is_http_only && is_whole;
+    }
+    if has_prefix(name, b"__Host-") {
+        return is_secure && is_whole;
+    }
+    if has_prefix(name, b"__Http-") {
+        return is_secure && is_http_only;
+    }
+    is_secure || !has_prefix(name, b"__Secure-")
+}
+
+/// Shows all but the value, of which it shows only the length.
+impl Debug for Cookie {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cookie")
+            .field("name", &String::from_utf8_lossy(&self.name))
+            .field("value_length", &self.value.len())
+            .field("domain", &self.domain)
+            .field("is_host_only", &self.is_host_only)
+            .field("path", &self.path)
+            .field("expires", &self.expires)
+            .field("is_secure", &self.is_secure)
+            .field("is_http_only", &self.is_http_only)
+            .field("same_site", &self.same_site)
+            .finish()
+    }
+}

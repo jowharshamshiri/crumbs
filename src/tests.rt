@@ -1,0 +1,840 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The tests, by the sections of draft-ietf-httpbis-rfc6265bis-22. Those that say so have the cases of a file of
+//! web-platform-tests that is no table of cases, so that conformance/ cannot run it.
+
+use crate::*;
+
+const NOW: u64 = 1_800_000_000;
+const NAVIGATION: Context = Context::CrossSiteNavigation { is_safe: true };
+const POST_NAVIGATION: Context = Context::CrossSiteNavigation { is_safe: false };
+const SCRIPT: Context = Context::Script { is_same_site: true };
+
+#[partial]
+fn at(url: &str) -> Address {
+    let (is_secure, rest) = match url.strip_prefix("https://") {
+        Some(rest) => (true, rest),
+        None => (false, url.strip_prefix("http://").unwrap()),
+    };
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end] != b'/' {
+        end += 1;
+    }
+    let host = str::from_utf8(bytes.get(..end).unwrap()).ok().unwrap();
+    let path = str::from_utf8(bytes.get(end..).unwrap()).ok().unwrap();
+    if is_secure { Address::https(host, path).unwrap() } else { Address::http(host, path).unwrap() }
+}
+
+#[partial]
+fn set(jar: &mut Jar, url: &str, line: &[u8]) -> Result<(), CookieError> {
+    jar.receive(&at(url), line, NOW)
+}
+
+#[partial]
+fn nth(jar: &Jar, i: usize) -> &Cookie {
+    jar.cookies().get(i).unwrap()
+}
+
+/// What the jar sends, or nothing.
+#[partial]
+fn sent(jar: &mut Jar, url: &str) -> Vec<u8> {
+    jar.header(&at(url), NOW).unwrap_or(Vec::new())
+}
+
+/// What a new jar sends to `url` once it got `line` from there.
+#[partial]
+fn echo(url: &str, line: &[u8]) -> Vec<u8> {
+    let mut jar = Jar::new();
+    let _ = set(&mut jar, url, line);
+    sent(&mut jar, url)
+}
+
+/// Why a new jar refuses `line` from `url`.
+#[partial]
+fn refusal(url: &str, line: &[u8]) -> Option<CookieError> {
+    set(&mut Jar::new(), url, line).err()
+}
+
+#[partial]
+fn long(start: &[u8], count: usize) -> Vec<u8> {
+    let mut out = start.to_vec();
+    for _ in 0..count {
+        out.push(b'a');
+    }
+    out
+}
+
+#[partial]
+fn holds(text: &str, part: &str) -> bool {
+    let (text, part) = (text.as_bytes(), part.as_bytes());
+    for i in 0..text.len() {
+        if text[i..].starts_with(part) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- A client
+
+#[test]
+#[partial]
+fn a_client_logs_in_and_keeps_its_session() {
+    let mut jar = Jar::new();
+    let login = Address::https("example.com", "/login").unwrap();
+    assert!(jar.header(&login, NOW).is_none());
+    for line in [&b"id=s3cret; Path=/; HttpOnly; Secure; SameSite=Strict"[..], b"theme=dark; Path=/", b"seen=1"] {
+        assert!(jar.receive(&login, line, NOW).is_ok());
+    }
+    let inbox = Address::https("example.com", "/inbox").unwrap();
+    assert!(jar.header(&inbox, NOW).unwrap() == b"id=s3cret; theme=dark; seen=1".to_vec());
+    let mut later = Jar::new();
+    assert!(later.load(&jar.save()).is_ok());
+    assert!(later.header(&inbox, NOW + 60).unwrap() == b"id=s3cret; theme=dark; seen=1".to_vec());
+    // The server logs it out.
+    assert!(later.receive(&inbox, b"id=; Path=/; Max-Age=0; Secure", NOW + 61).is_ok());
+    assert!(later.header(&inbox, NOW + 61).unwrap() == b"theme=dark; seen=1".to_vec());
+}
+
+// ---- Addresses
+
+#[test]
+#[partial]
+fn hosts_of_an_address() {
+    assert!(Address::https("Example.COM", "/").unwrap().host() == "example.com");
+    for host in ["localhost", "127.0.0.1", "[::1]", "[2001:db8::7]", "xn--bcher-kva.example", "a_b.example", "example.com."] {
+        assert!(Address::https(host, "/").is_ok());
+    }
+    for host in ["", "example.com:443", "user@example.com", "https://example.com", "example.com/", "a b", "a;b", "a\nb", "bücher.example",
+        "[::1", "::1", "[]", "[1.2.3.4]", "[::g]"]
+    {
+        assert!(Address::https(host, "/").err() == Some(AddressError::Host));
+    }
+    let longest = String::from_utf8(long(b"", 255)).ok().unwrap();
+    assert!(Address::https(&longest, "/").is_ok());
+    let longer = String::from_utf8(long(b"", 256)).ok().unwrap();
+    assert!(Address::https(&longer, "/").err() == Some(AddressError::Host));
+}
+
+#[test]
+#[partial]
+fn paths_of_an_address() {
+    assert!(Address::https("a.example", "").unwrap().path() == "/");
+    assert!(Address::https("a.example", "/a/b?c=/d#e").unwrap().path() == "/a/b");
+    assert!(Address::https("a.example", "/a#b?c").unwrap().path() == "/a");
+    assert!(Address::https("a.example", "?q").unwrap().path() == "/");
+    for path in ["a", "/a\tb", "/a\nb", "/é"] {
+        assert!(Address::https("a.example", path).err() == Some(AddressError::Path));
+    }
+    assert!(Address::https("a.example", "/").unwrap().is_secure() && !Address::http("a.example", "/").unwrap().is_secure());
+}
+
+#[test]
+#[partial]
+fn a_public_suffix_is_the_end_of_the_host() {
+    let shop = at("https://shop.example.co.uk/");
+    for suffix in ["co.uk", "CO.UK", "uk", "shop.example.co.uk"] {
+        assert!(shop.clone().public_suffix(suffix).is_ok());
+    }
+    for suffix in ["", ".uk", ".co.uk", "o.uk", "com", "a.shop.example.co.uk", "co.uk."] {
+        assert!(shop.clone().public_suffix(suffix).err() == Some(AddressError::PublicSuffix));
+    }
+    assert!(at("https://127.0.0.1/").public_suffix("1").err() == Some(AddressError::PublicSuffix));
+    assert!(at("https://127.0.0.1/").public_suffix("127.0.0.1").is_err() && at("https://[::1]/").public_suffix("[::1]").is_err());
+}
+
+// ---- Section 5.6: the Set-Cookie field
+
+#[test]
+#[partial]
+fn a_line_is_read() {
+    let line = b" id = a=b ; domain=.Example.COM; PATH=/a; Secure; httponly; samesite=lax; max-age=60; Expires=Thu, 01 Jan 1970 00:01:00 GMT; x=y";
+    let cookie = SetCookie::parse(line).ok().unwrap();
+    assert!(cookie.name() == b"id" && cookie.value() == b"a=b");
+    assert!(cookie.domain() == Some(b"example.com".as_slice()) && cookie.path() == Some(b"/a".as_slice()));
+    assert!(cookie.is_secure() && cookie.is_http_only() && cookie.same_site() == SameSite::Lax);
+    assert!(cookie.max_age() == Some(60) && cookie.expires() == Some(60));
+    let bare = SetCookie::parse(b"token").ok().unwrap();
+    assert!(bare.name() == b"" && bare.value() == b"token" && bare.domain().is_none() && bare.path().is_none());
+    assert!(bare.max_age().is_none() && bare.expires().is_none() && bare.same_site() == SameSite::Unset);
+    assert!(!bare.is_secure() && !bare.is_http_only());
+}
+
+/// name/name-ctl.html, value/value-ctl.html and attributes/attributes-ctl.sub.html of web-platform-tests.
+#[test]
+#[partial]
+fn control_characters_refuse_a_cookie() {
+    for byte in 0..128u8 {
+        let is_refused = (byte < 0x20 && byte != b'\t') || byte == 0x7f;
+        for (start, end) in [(&b"te"[..], &b"st=1"[..]), (b"test=1", b"2"), (b"test=1; Path=/", b"x"), (b"test=1; Un", b"known")] {
+            let mut line = start.to_vec();
+            line.push(byte);
+            line.extend_from_slice(end);
+            assert!((SetCookie::parse(&line).err() == Some(CookieError::Control)) == is_refused);
+        }
+    }
+    assert!(echo("https://a.example/", b"a=1\t2") == b"a=1\t2".to_vec());
+    // What is not UTF-8 is kept as it is.
+    assert!(echo("https://a.example/", b"a\xff=\xfe") == b"a\xff=\xfe".to_vec());
+}
+
+#[test]
+#[partial]
+fn a_cookie_needs_a_name_or_a_value() {
+    for line in [&b""[..], b"=", b" ", b";", b" = ; Path=/"] {
+        assert!(SetCookie::parse(line).err() == Some(CookieError::Empty));
+    }
+    assert!(echo("https://a.example/", b"a=") == b"a=".to_vec());
+    assert!(echo("https://a.example/", b"=a") == b"a".to_vec());
+}
+
+#[test]
+#[partial]
+fn the_longest_name_and_value() {
+    assert!(SetCookie::parse(&long(b"n=", MAX_NAME_VALUE - 1)).is_ok());
+    assert!(SetCookie::parse(&long(b"n=", MAX_NAME_VALUE)).err() == Some(CookieError::TooLong));
+    assert!(SetCookie::parse(&long(b"", MAX_NAME_VALUE)).is_ok());
+    assert!(SetCookie::parse(&long(b"", MAX_NAME_VALUE + 1)).err() == Some(CookieError::TooLong));
+    let mut name = long(b"", MAX_NAME_VALUE + 1);
+    name.push(b'=');
+    assert!(SetCookie::parse(&name).err() == Some(CookieError::TooLong));
+}
+
+#[test]
+#[partial]
+fn an_attribute_that_is_too_long_is_not_there() {
+    let url = "https://a.example/x/y";
+    let mut line = long(b"a=1; Path=/x; Path=/", MAX_ATTRIBUTE);
+    assert!(echo(url, &line) == b"a=1".to_vec());
+    line.pop();
+    assert!(echo(url, &line) == b"".to_vec());
+}
+
+#[test]
+#[partial]
+fn max_age_is_a_whole_number() {
+    for (text, age) in [(&b"60"[..], Some(60)), (b"0", Some(0)), (b"-1", Some(0)), (b"-99999999999999999999999", Some(0)), (b"007", Some(7)),
+        (b"34559999", Some(MAX_AGE - 1)), (b"34560001", Some(MAX_AGE)), (b"99999999999999999999999", Some(MAX_AGE)), (b"", None), (b"-", None),
+        (b"+1", None), (b"1.5", None), (b"1 0", None), (b"\"60\"", None), (b"60s", None)]
+    {
+        let mut line = b"a=1; Max-Age=".to_vec();
+        line.extend_from_slice(text);
+        assert!(SetCookie::parse(&line).ok().unwrap().max_age() == age);
+    }
+    // One that is no number leaves the one before it.
+    assert!(SetCookie::parse(b"a=1; Max-Age=5; Max-Age=x").ok().unwrap().max_age() == Some(5));
+}
+
+// ---- Sections 5.5 and 5.7: the end of a cookie
+
+#[test]
+#[partial]
+fn a_cookie_is_gone_at_its_end() {
+    let page = at("https://a.example/");
+    let mut jar = Jar::new();
+    for line in [&b"s=1"[..], b"a=1; Max-Age=60", b"b=1; Expires=Fri, 15 Jan 2027 08:01:00 GMT",
+        b"c=1; Max-Age=120; Expires=Thu, 01 Jan 1970 00:00:00 GMT", b"d=1; Expires=no date"]
+    {
+        assert!(jar.receive(&page, line, NOW).is_ok());
+    }
+    assert!(jar.header(&page, NOW + 59).unwrap() == b"s=1; a=1; b=1; c=1; d=1".to_vec());
+    assert!(jar.header(&page, NOW + 60).unwrap() == b"s=1; c=1; d=1".to_vec());
+    assert!(jar.header(&page, NOW + 120).unwrap() == b"s=1; d=1".to_vec());
+    // A cookie that is over deletes the one of its name.
+    assert!(jar.receive(&page, b"s=2; Expires=Mon, 01 Jan 1601 00:00:00 GMT", NOW + 121).is_ok());
+    assert!(jar.cookies().len() == 1);
+    // The last case of attributes/expires.html of web-platform-tests, which is in no table.
+    let greek = "t=1; Expires=Thu Apr 10 1980 16:33:12 GMT-0700 (Θερινή ώρα Ειρηνικού)";
+    assert!(jar.receive(&page, greek.as_bytes(), NOW).is_ok() && jar.cookies().len() == 1);
+    // At any time, also at none.
+    assert!(jar.receive(&page, b"z=1; Max-Age=0", 0).is_ok());
+    assert!(jar.header(&page, 0).unwrap() == b"d=1".to_vec());
+}
+
+#[test]
+#[partial]
+fn no_cookie_lasts_longer_than_400_days() {
+    let page = at("https://a.example/");
+    for line in [&b"a=1; Max-Age=99999999999"[..], b"a=1; Expires=Fri, 31 Dec 9999 23:59:59 GMT"] {
+        let mut jar = Jar::new();
+        assert!(jar.receive(&page, line, NOW).is_ok());
+        assert!(nth(&jar, 0).expires() == Some(NOW + MAX_AGE));
+        assert!(jar.header(&page, NOW + MAX_AGE - 1).is_some());
+        assert!(jar.header(&page, NOW + MAX_AGE).is_none());
+    }
+    // Near the end of time, sums stop.
+    let mut jar = Jar::new();
+    assert!(jar.receive(&page, b"a=1; Max-Age=60", u64::MAX - 1).is_ok());
+    assert!(jar.header(&page, u64::MAX - 1).is_some());
+}
+
+// ---- Section 5.7: domains
+
+#[test]
+#[partial]
+fn host_only_and_domain_cookies() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, "https://www.example.com/", b"host=1").is_ok());
+    assert!(set(&mut jar, "https://www.example.com/", b"wide=2; Domain=.Example.COM").is_ok());
+    assert!(sent(&mut jar, "https://www.example.com/") == b"host=1; wide=2".to_vec());
+    assert!(sent(&mut jar, "https://WWW.example.com/") == b"host=1; wide=2".to_vec());
+    assert!(sent(&mut jar, "https://a.www.example.com/") == b"wide=2".to_vec());
+    assert!(sent(&mut jar, "https://example.com/") == b"wide=2".to_vec());
+    assert!(sent(&mut jar, "https://notexample.com/") == b"".to_vec());
+    assert!(!nth(&jar, 1).is_host_only() && nth(&jar, 1).domain() == "example.com");
+    for domain in [&b"a=1; Domain=other.com"[..], b"a=1; Domain=a.www.example.com", b"a=1; Domain=ample.com", b"a=1; Domain=..example.com",
+        b"a=1; Domain=.", b"a=1; Domain=example.com.", b"a=1; Domain=\xe9.com"]
+    {
+        assert!(refusal("https://www.example.com/", domain) == Some(CookieError::Domain));
+    }
+}
+
+#[test]
+#[partial]
+fn the_last_domain_counts() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, "https://www.example.com/", b"a=1; Domain=example.com; Domain=").is_ok());
+    assert!(nth(&jar, 0).is_host_only() && nth(&jar, 0).domain() == "www.example.com");
+    assert!(refusal("https://www.example.com/", b"a=1; Domain=example.com; Domain=other.com") == Some(CookieError::Domain));
+}
+
+#[test]
+#[partial]
+fn addresses_of_machines_have_no_parents() {
+    assert!(refusal("https://127.0.0.1/", b"a=1; Domain=0.0.1") == Some(CookieError::Domain));
+    let mut jar = Jar::new();
+    for url in ["https://127.0.0.1/", "https://[::1]/"] {
+        assert!(set(&mut jar, url, b"ip=1").is_ok());
+        assert!(sent(&mut jar, url) == b"ip=1".to_vec());
+    }
+    assert!(set(&mut jar, "https://127.0.0.1/", b"own=1; Domain=127.0.0.1").is_ok());
+    assert!(sent(&mut jar, "https://127.0.0.1/") == b"ip=1; own=1".to_vec());
+    assert!(sent(&mut jar, "https://1.127.0.0.1/") == b"".to_vec());
+}
+
+#[test]
+#[partial]
+fn no_cookie_for_a_public_suffix() {
+    // Without the caller's word, a domain of one label is one.
+    assert!(refusal("https://www.example.com/", b"a=1; Domain=com") == Some(CookieError::PublicSuffix));
+    assert!(refusal("https://example.com./", b"a=1; Domain=com.") == Some(CookieError::PublicSuffix));
+    assert!(refusal("https://evil.co.uk/", b"a=1; Domain=co.uk").is_none());
+    let evil = at("https://evil.co.uk/").public_suffix("co.uk").unwrap();
+    let mut jar = Jar::new();
+    assert!(jar.receive(&evil, b"a=1; Domain=co.uk", NOW).err() == Some(CookieError::PublicSuffix));
+    assert!(jar.receive(&evil, b"a=1; Domain=uk", NOW).err() == Some(CookieError::PublicSuffix));
+    assert!(jar.receive(&evil, b"a=1; Domain=evil.co.uk", NOW).is_ok());
+    assert!(!nth(&jar, 0).is_host_only());
+    // The host itself may be one, and then the cookie is for it alone.
+    let host = at("https://github.example/").public_suffix("github.example").unwrap();
+    assert!(jar.receive(&host, b"own=1; Domain=github.example", NOW).is_ok());
+    assert!(jar.header(&host, NOW).unwrap() == b"own=1".to_vec());
+    assert!(sent(&mut jar, "https://user.github.example/") == b"".to_vec());
+    assert!(set(&mut jar, "https://localhost/", b"l=1; Domain=localhost").is_ok());
+    assert!(sent(&mut jar, "https://localhost/") == b"l=1".to_vec() && sent(&mut jar, "https://a.localhost/") == b"".to_vec());
+}
+
+/// Section 5.8.3: the list may have grown since the cookie came.
+#[test]
+#[partial]
+fn a_cookie_whose_domain_became_a_public_suffix_is_not_sent() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, "https://a.pages.example/", b"a=1; Domain=pages.example").is_ok());
+    let other = at("https://b.pages.example/");
+    assert!(jar.header(&other, NOW).is_some());
+    assert!(jar.header(&other.public_suffix("pages.example").unwrap(), NOW).is_none());
+}
+
+// ---- Sections 5.1.4 and 5.8.3: paths
+
+/// path/match.html and path/match-segment-boundaries.https.window.js of web-platform-tests.
+#[test]
+#[partial]
+fn a_path_covers_what_is_under_it() {
+    for (path, is_sent) in [("/", true), ("/a", true), ("/a/", true), ("/a/b.py", true), ("/a/b", false), ("/a/b.py/", false),
+        ("/a/b.py/c", false), ("/A", false), ("/ab", false), ("/a/b.p", false)]
+    {
+        let mut line = b"t=1; Path=".to_vec();
+        line.extend_from_slice(path.as_bytes());
+        assert!((echo("https://a.example/a/b.py", &line) == b"t=1".to_vec()) == is_sent);
+    }
+}
+
+/// path/default.html of web-platform-tests.
+#[test]
+#[partial]
+fn the_default_path_is_the_directory() {
+    for (url, path) in [("https://a.example", "/"), ("https://a.example/", "/"), ("https://a.example/a", "/"), ("https://a.example/a/", "/a"),
+        ("https://a.example/a/b/c", "/a/b"), ("https://a.example/a//b", "/a/"), ("https://a.example/a;b/c", "/a;b")]
+    {
+        for line in [&b"t=1"[..], b"t=1; Path=", b"t=1; Path", b"t=1; Path=x", b"t=1; Path=/z; Path=x"] {
+            let mut jar = Jar::new();
+            assert!(set(&mut jar, url, line).is_ok());
+            assert!(nth(&jar, 0).path() == path);
+        }
+    }
+    let mut url = String::from("https://a.example");
+    url.push_str(&String::from_utf8(long(b"/", MAX_ATTRIBUTE - 1)).ok().unwrap());
+    let mut longer = url.clone();
+    url.push_str("/x");
+    longer.push_str("a/x");
+    assert!(refusal(&url, b"t=1").is_none());
+    assert!(refusal(&longer, b"t=1") == Some(CookieError::TooLong));
+}
+
+/// path/non-ascii-path-attribute.https.window.js of web-platform-tests.
+#[test]
+#[partial]
+fn a_path_is_ascii() {
+    assert!(refusal("https://a.example/", b"t=1; Path=/\xff") == Some(CookieError::Path));
+    assert!(refusal("https://a.example/", b"t=1; Path=/\xff; Path=/").is_none());
+    assert!(refusal("https://a.example/", b"t=1; Path=/; Path=/\xc3\xa9") == Some(CookieError::Path));
+}
+
+#[test]
+#[partial]
+fn longer_paths_go_first_and_then_the_earlier_stored() {
+    let mut jar = Jar::new();
+    for line in [&b"b=1; Path=/"[..], b"a=1; Path=/", b"deep=1; Path=/p/q", b"mid=1; Path=/p"] {
+        assert!(set(&mut jar, "https://a.example/", line).is_ok());
+    }
+    // One that is replaced keeps its place.
+    assert!(set(&mut jar, "https://a.example/", b"b=2; Path=/").is_ok());
+    assert!(sent(&mut jar, "https://a.example/p/q/r") == b"deep=1; mid=1; b=2; a=1".to_vec());
+}
+
+// ---- Section 5.7: Secure, HttpOnly, SameSite and prefixes
+
+/// secure/set-from-http.sub.html and its fellows of web-platform-tests.
+#[test]
+#[partial]
+fn secure_cookies_need_a_secure_connection() {
+    assert!(refusal("http://a.example/", b"s=1; Secure") == Some(CookieError::NotSecure));
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, "https://a.example/", b"s=1; Secure").is_ok());
+    assert!(sent(&mut jar, "https://a.example/") == b"s=1".to_vec());
+    assert!(sent(&mut jar, "http://a.example/") == b"".to_vec());
+}
+
+#[test]
+#[partial]
+fn no_secure_cookie_is_hidden() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, "https://www.a.example/", b"s=1; Secure; Path=/login; Domain=a.example").is_ok());
+    for line in [&b"s=2; Path=/login"[..], b"s=2; Path=/login/en", b"s=2; Path=/login; Domain=a.example", b"s=2; Path=/login/"] {
+        assert!(set(&mut jar, "http://www.a.example/", line).err() == Some(CookieError::Shadows));
+    }
+    assert!(set(&mut jar, "http://a.example/", b"s=2; Path=/login").err() == Some(CookieError::Shadows));
+    // Another path, name or host hides nothing, and a secure connection may replace it.
+    for line in [&b"s=2; Path=/"[..], b"s=2; Path=/log", b"t=2; Path=/login"] {
+        assert!(set(&mut jar, "http://www.a.example/", line).is_ok());
+    }
+    assert!(set(&mut jar, "http://b.example/", b"s=2; Path=/login").is_ok());
+    assert!(set(&mut jar, "https://www.a.example/", b"s=2; Path=/login").is_ok());
+    // Also where the Secure cookie is of a name under the new one's domain.
+    let mut under = Jar::new();
+    assert!(set(&mut under, "https://www.a.example/", b"s=1; Secure").is_ok());
+    assert!(set(&mut under, "http://b.a.example/", b"s=2; Domain=a.example").err() == Some(CookieError::Shadows));
+}
+
+/// attributes/httponly-overwrite.https.window.js of web-platform-tests, among others.
+#[test]
+#[partial]
+fn scripts_do_not_touch_http_only_cookies() {
+    let page = at("https://a.example/");
+    let mut jar = Jar::new();
+    assert!(jar.receive(&page, b"h=1; HttpOnly", NOW).is_ok());
+    assert!(jar.receive_in(&page, b"h=2", NOW, SCRIPT).err() == Some(CookieError::HttpOnly));
+    assert!(jar.receive_in(&page, b"j=1; HttpOnly", NOW, SCRIPT).err() == Some(CookieError::HttpOnly));
+    assert!(jar.receive_in(&page, b"k=1", NOW, SCRIPT).is_ok());
+    assert!(jar.header_in(&page, NOW, SCRIPT).unwrap() == b"k=1".to_vec());
+    assert!(jar.header(&page, NOW).unwrap() == b"h=1; k=1".to_vec());
+    assert!(jar.receive_in(&page, b"h=; Max-Age=0", NOW, SCRIPT).err() == Some(CookieError::HttpOnly));
+    // A response may take the HttpOnly away.
+    assert!(jar.receive(&page, b"h=1", NOW).is_ok());
+    assert!(jar.header_in(&page, NOW, SCRIPT).unwrap() == b"h=1; k=1".to_vec());
+}
+
+/// The rules of samesite/ in web-platform-tests, whose tests need a browser.
+#[test]
+#[partial]
+fn same_site_decides_what_other_sites_requests_carry() {
+    let page = at("https://a.example/");
+    let mut jar = Jar::new();
+    for line in [&b"strict=1; SameSite=Strict"[..], b"lax=1; SameSite=Lax", b"unset=1", b"other=1; SameSite=Other", b"none=1; SameSite=None; Secure"] {
+        assert!(jar.receive(&page, line, NOW).is_ok());
+    }
+    let all = b"strict=1; lax=1; unset=1; other=1; none=1".to_vec();
+    assert!(jar.header(&page, NOW).unwrap() == all && jar.header_in(&page, NOW, SCRIPT).unwrap() == all);
+    assert!(jar.header_in(&page, NOW, NAVIGATION).unwrap() == b"lax=1; unset=1; other=1; none=1".to_vec());
+    for context in [POST_NAVIGATION, Context::CrossSite, Context::Script { is_same_site: false }] {
+        assert!(jar.header_in(&page, NOW, context).unwrap() == b"none=1".to_vec());
+    }
+}
+
+#[test]
+#[partial]
+fn same_site_decides_what_other_sites_requests_set() {
+    let page = at("https://a.example/");
+    for context in [Context::SameSite, NAVIGATION, POST_NAVIGATION, SCRIPT] {
+        assert!(Jar::new().receive_in(&page, b"a=1; SameSite=Strict", NOW, context).is_ok());
+    }
+    for context in [Context::CrossSite, Context::Script { is_same_site: false }] {
+        for line in [&b"a=1; SameSite=Strict"[..], b"a=1; SameSite=Lax", b"a=1"] {
+            assert!(Jar::new().receive_in(&page, line, NOW, context).err() == Some(CookieError::SameSite));
+        }
+        assert!(Jar::new().receive_in(&page, b"a=1; SameSite=None; Secure", NOW, context).is_ok());
+    }
+    assert!(refusal("https://a.example/", b"a=1; SameSite=None") == Some(CookieError::SameSite));
+}
+
+#[test]
+#[partial]
+fn the_last_same_site_counts() {
+    for (line, same_site) in [(&b"a=1; SameSite=Lax; SameSite=none"[..], SameSite::None), (b"a=1; SameSite=None; SameSite=STRICT", SameSite::Strict),
+        (b"a=1; SameSite=Strict; SameSite=Other", SameSite::Unset), (b"a=1; SameSite", SameSite::Unset)]
+    {
+        assert!(SetCookie::parse(line).ok().unwrap().same_site() == same_site);
+    }
+}
+
+/// The rules of prefix/ in web-platform-tests, whose files make their cases in steps.
+#[test]
+#[partial]
+fn prefixes_promise_attributes() {
+    let url = "https://www.a.example/";
+    for line in [&b"__Secure-a=1; Secure; Domain=a.example"[..], b"__SeCuRe-a=1; Secure", b"__Host-a=1; Secure; Path=/", b"__host-a=1; Secure; Path=/; Domain=",
+        b"__Http-a=1; Secure; HttpOnly; Domain=a.example", b"__Host-Http-a=1; Secure; HttpOnly; Path=/", b"__Secur-a=1", b"_Host-a=1"]
+    {
+        assert!(refusal(url, line).is_none());
+    }
+    for line in [&b"__Secure-a=1"[..], b"__secure-a=1; Domain=a.example", b"__Host-a=1; Path=/", b"__HoSt-a=1; Secure; Path=/; Domain=www.a.example",
+        b"__Host-a=1; Secure; Path=/x", b"__Http-a=1; Secure", b"__hTTp-a=1; HttpOnly", b"__Host-Http-a=1; Secure; Path=/",
+        b"__Host-Http-a=1; HttpOnly; Path=/", b"__Host-Http-a=1; Secure; HttpOnly; Path=/x",
+        b"__Host-Http-a=1; Secure; HttpOnly; Path=/; Domain=a.example"]
+    {
+        assert!(refusal(url, line) == Some(CookieError::Prefix));
+    }
+    // prefix/__host.explicit-path.https.window.js: a default path of / is not enough.
+    for line in [&b"__Host-a=1; Secure"[..], b"__Host-a=1; Secure; Path=", b"__Host-a=1; Secure; Path"] {
+        assert!(refusal(url, line) == Some(CookieError::Prefix));
+    }
+    // A value alone may not look like a prefixed cookie, whatever attributes it has.
+    for line in [&b"__Secure-a=1"[..], b"__host-a", b"__Http-a", b"__Host-Http-a"] {
+        let mut nameless = b"=".to_vec();
+        nameless.extend_from_slice(line);
+        nameless.extend_from_slice(b"; Secure; HttpOnly; Path=/");
+        assert!(refusal(url, &nameless) == Some(CookieError::Prefix));
+    }
+}
+
+// ---- Section 5.7, steps 23 and 24: what a cookie replaces
+
+#[test]
+#[partial]
+fn a_cookie_replaces_one_of_its_name_domain_and_path() {
+    let mut jar = Jar::new();
+    for line in [&b"a=1"[..], b"a=2", b"a=3; Path=/x", b"A=4", b"a=5; Domain=www.a.example", b"a=6; Domain=a.example"] {
+        assert!(set(&mut jar, "https://www.a.example/", line).is_ok());
+    }
+    // One for the host alone and one for its domain are two.
+    assert!(sent(&mut jar, "https://www.a.example/x") == b"a=3; a=2; A=4; a=5; a=6".to_vec());
+    assert!(nth(&jar, 0).order() == 0 && nth(&jar, 0).value() == b"2");
+}
+
+// ---- Section 5.7: a full jar
+
+#[test]
+#[partial]
+fn a_full_domain_loses_the_longest_unused_and_first_one_without_secure() {
+    let mut jar = Jar::with(Options::new().max_per_domain(3));
+    let page = at("https://a.example/");
+    for line in [&b"s=1; Secure; Path=/s"[..], b"b=1; Path=/b", b"c=1; Path=/c"] {
+        assert!(jar.receive(&page, line, NOW).is_ok());
+    }
+    assert!(set(&mut jar, "https://b.example/", b"other=1").is_ok());
+    // b is sent, so c is the longest unused of those without Secure.
+    assert!(sent(&mut jar, "https://a.example/b") == b"b=1".to_vec());
+    assert!(jar.receive(&page, b"d=1; Secure; Path=/d", NOW).is_ok());
+    assert!(jar.save() == b"crumbs 1\ns=1; Domain=a.example; HostOnly; Secure; Path=/s\nb=1; Domain=a.example; HostOnly; Path=/b\nother=1; Domain=b.example; HostOnly; Path=/\nd=1; Domain=a.example; HostOnly; Secure; Path=/d\n".to_vec());
+    assert!(jar.receive(&page, b"e=1; Secure; Path=/e", NOW).is_ok());
+    // Now all of the domain have Secure, and the first of them was never sent.
+    assert!(jar.receive(&page, b"f=1; Secure; Path=/f", NOW).is_ok());
+    assert!(sent(&mut jar, "https://a.example/s") == b"".to_vec() && sent(&mut jar, "https://a.example/d") == b"d=1".to_vec());
+    assert!(jar.cookies().len() == 4);
+}
+
+#[test]
+#[partial]
+fn a_full_jar_loses_the_longest_unused() {
+    let mut jar = Jar::with(Options::new().max_cookies(2));
+    assert!(set(&mut jar, "https://a.example/", b"a=1; Secure").is_ok());
+    assert!(set(&mut jar, "https://b.example/", b"b=1").is_ok());
+    assert!(sent(&mut jar, "https://b.example/") == b"b=1".to_vec());
+    assert!(set(&mut jar, "https://c.example/", b"c=1").is_ok());
+    assert!(jar.cookies().len() == 2 && sent(&mut jar, "https://a.example/") == b"".to_vec());
+    // Replacing one drops no other, and one that is over makes room.
+    assert!(set(&mut jar, "https://c.example/", b"c=2; Max-Age=5").is_ok());
+    assert!(sent(&mut jar, "https://b.example/") == b"b=1".to_vec());
+    assert!(jar.receive(&at("https://d.example/"), b"d=1", NOW + 5).is_ok());
+    assert!(sent(&mut jar, "https://b.example/") == b"b=1".to_vec());
+    let mut none = Jar::with(Options::new().max_cookies(0));
+    assert!(set(&mut none, "https://a.example/", b"a=1").err() == Some(CookieError::Full));
+    let mut nowhere = Jar::with(Options::new().max_per_domain(0));
+    assert!(set(&mut nowhere, "https://a.example/", b"a=1").err() == Some(CookieError::Full));
+}
+
+#[test]
+#[partial]
+fn a_jar_may_refuse_when_it_is_full() {
+    let mut jar = Jar::with(Options::new().max_cookies(3).max_per_domain(2).refuse_when_full());
+    assert!(set(&mut jar, "https://a.example/", b"a=1").is_ok() && set(&mut jar, "https://a.example/", b"b=1").is_ok());
+    assert!(set(&mut jar, "https://a.example/", b"c=1").err() == Some(CookieError::Full));
+    assert!(set(&mut jar, "https://b.example/", b"c=1").is_ok());
+    assert!(set(&mut jar, "https://c.example/", b"d=1").err() == Some(CookieError::Full));
+    assert!(jar.save() == b"crumbs 1\na=1; Domain=a.example; HostOnly; Path=/\nb=1; Domain=a.example; HostOnly; Path=/\nc=1; Domain=b.example; HostOnly; Path=/\n".to_vec());
+    assert!(set(&mut jar, "https://a.example/", b"a=2").is_ok());
+    assert!(set(&mut jar, "https://a.example/", b"a=; Max-Age=0").is_ok());
+    assert!(set(&mut jar, "https://a.example/", b"c=1").is_ok());
+}
+
+#[test]
+#[partial]
+fn a_cookie_that_is_over_needs_no_room() {
+    for options in [Options::new().max_cookies(1), Options::new().max_cookies(1).refuse_when_full()] {
+        let mut jar = Jar::with(options);
+        assert!(set(&mut jar, "https://a.example/", b"a=1").is_ok());
+        assert!(set(&mut jar, "https://a.example/", b"b=; Max-Age=0").is_ok());
+        assert!(sent(&mut jar, "https://a.example/") == b"a=1".to_vec());
+        assert!(set(&mut jar, "https://a.example/", b"a=; Max-Age=0").is_ok() && jar.cookies().len() == 0);
+    }
+}
+
+#[test]
+#[partial]
+fn the_limits_that_a_jar_has_by_itself() {
+    let mut jar = Jar::new();
+    for i in 0..61u32 {
+        for j in 0..51u32 {
+            let mut host = i.to_string();
+            host.push_str(".example");
+            let mut line = j.to_string().as_bytes().to_vec();
+            line.extend_from_slice(b"=1");
+            assert!(jar.receive(&Address::https(&host, "/").unwrap(), &line, NOW).is_ok());
+        }
+        assert!(jar.cookies().len() == if i < 60 { (i as usize + 1) * MAX_PER_DOMAIN } else { MAX_COOKIES });
+    }
+}
+
+// ---- Cookies from parts
+
+const PARTS: Parts<'static> = Parts {
+    name: b"id",
+    value: b"1",
+    domain: "a.example",
+    is_host_only: true,
+    path: "/",
+    expires: None,
+    is_secure: true,
+    is_http_only: true,
+    same_site: SameSite::Lax,
+    order: 7,
+};
+
+#[test]
+#[partial]
+fn a_cookie_from_parts_is_one_that_a_jar_takes() {
+    let cookie = Cookie::new(Parts { domain: "A.Example", expires: Some(9), ..PARTS }).ok().unwrap();
+    assert!(cookie.name() == b"id" && cookie.value() == b"1" && cookie.domain() == "a.example" && cookie.path() == "/" && cookie.is_host_only());
+    assert!(cookie.expires() == Some(9) && cookie.is_secure() && cookie.is_http_only() && cookie.same_site() == SameSite::Lax && cookie.order() == 7);
+    let long_value = long(b"", MAX_NAME_VALUE - 1);
+    let long_path = String::from_utf8(long(b"/", MAX_ATTRIBUTE)).ok().unwrap();
+    for (parts, error) in [
+        (Parts { name: b"a\n", ..PARTS }, CookieError::Control),
+        (Parts { value: b"a\0", ..PARTS }, CookieError::Control),
+        (Parts { path: "/a\n", ..PARTS }, CookieError::Control),
+        (Parts { name: b"", value: b"", ..PARTS }, CookieError::Empty),
+        (Parts { value: &long_value, ..PARTS }, CookieError::TooLong),
+        (Parts { path: &long_path, ..PARTS }, CookieError::TooLong),
+        (Parts { name: b"a=b", ..PARTS }, CookieError::Text),
+        (Parts { name: b"a;b", ..PARTS }, CookieError::Text),
+        (Parts { value: b"a;b", ..PARTS }, CookieError::Text),
+        (Parts { value: b" a", ..PARTS }, CookieError::Text),
+        (Parts { name: b"a\t", ..PARTS }, CookieError::Text),
+        (Parts { domain: "", ..PARTS }, CookieError::Domain),
+        (Parts { domain: "a;b", ..PARTS }, CookieError::Domain),
+        (Parts { domain: "127.0.0.1", is_host_only: false, ..PARTS }, CookieError::Domain),
+        (Parts { domain: "com", is_host_only: false, ..PARTS }, CookieError::PublicSuffix),
+        (Parts { path: "", ..PARTS }, CookieError::Path),
+        (Parts { path: "a", ..PARTS }, CookieError::Path),
+        (Parts { path: "/é", ..PARTS }, CookieError::Path),
+        (Parts { same_site: SameSite::None, is_secure: false, ..PARTS }, CookieError::SameSite),
+        (Parts { name: b"__Secure-a", is_secure: false, ..PARTS }, CookieError::Prefix),
+        (Parts { name: b"__Host-a", path: "/a", ..PARTS }, CookieError::Prefix),
+        (Parts { name: b"__Host-a", is_host_only: false, ..PARTS }, CookieError::Prefix),
+        (Parts { name: b"__Http-a", is_http_only: false, ..PARTS }, CookieError::Prefix),
+        (Parts { name: b"", value: b"__Host-a", ..PARTS }, CookieError::Prefix),
+    ] {
+        assert!(Cookie::new(parts).err() == Some(error));
+    }
+}
+
+#[test]
+#[partial]
+fn cookies_are_put_in_with_their_order() {
+    let mut jar = Jar::new();
+    for (name, order) in [(&b"a"[..], 5), (b"b", 9), (b"c", 2)] {
+        assert!(jar.insert(Cookie::new(Parts { name, order, ..PARTS }).ok().unwrap()).is_ok());
+    }
+    assert!(jar.insert(Cookie::new(Parts { name: b"b", value: b"2", order: 0, ..PARTS }).ok().unwrap()).is_ok());
+    assert!(jar.receive(&at("https://a.example/"), b"d=1", NOW).is_ok());
+    let mut orders = Vec::new();
+    for cookie in jar.cookies() {
+        orders.push(cookie.order());
+    }
+    assert!(orders == [5, 9, 10, 11].to_vec());
+    assert!(sent(&mut jar, "https://a.example/") == b"a=1; b=2; c=1; d=1".to_vec());
+}
+
+#[test]
+#[partial]
+fn a_cookie_is_for_a_host() {
+    let wide = Cookie::new(Parts { is_host_only: false, path: "/x", ..PARTS }).ok().unwrap();
+    assert!(wide.is_for(&at("http://a.example/")) && wide.is_for(&at("https://b.a.example/")) && !wide.is_for(&at("https://b.example/")));
+    let own = Cookie::new(PARTS).ok().unwrap();
+    assert!(own.is_for(&at("https://a.example/")) && !own.is_for(&at("https://b.a.example/")));
+}
+
+// ---- The end of a session
+
+#[test]
+#[partial]
+fn a_session_ends() {
+    let mut jar = Jar::with(Options::new().max_cookies(9));
+    assert!(set(&mut jar, "https://a.example/", b"a=1").is_ok() && set(&mut jar, "https://a.example/", b"b=1; Max-Age=9").is_ok());
+    jar.end_session();
+    assert!(sent(&mut jar, "https://a.example/") == b"b=1".to_vec());
+    jar.purge(NOW + 9);
+    assert!(jar.cookies().len() == 0);
+    assert!(set(&mut jar, "https://a.example/", b"a=1").is_ok());
+    jar.clear();
+    assert!(jar.cookies().len() == 0 && jar.options() == Options::new().max_cookies(9));
+}
+
+// ---- Saving and loading
+
+#[partial]
+fn load_error(text: &[u8]) -> Option<(usize, LoadErrorKind)> {
+    let error = Jar::new().load(text).err()?;
+    Some((error.line(), error.kind()))
+}
+
+#[test]
+#[partial]
+fn what_is_saved_is_loaded() {
+    let mut jar = Jar::new();
+    for line in [&b"a=1; Domain=example.com; Max-Age=60; Secure; HttpOnly; SameSite=None; Path=/a;b"[..], b"b==x=; SameSite=Strict", b"value only",
+        b"c=; SameSite=Lax; Secure", b"d=\xff\t\xfe; HttpOnly", b"e=1; Domain=example.com"]
+    {
+        assert!(set(&mut jar, "https://www.example.com/dir;x/page", line).is_ok());
+    }
+    assert!(set(&mut jar, "https://[::1]/", b"ip=1").is_ok());
+    let text = jar.save();
+    let whole = b"crumbs 1\na=1; Domain=example.com; Expires=1800000060; Secure; HttpOnly; SameSite=None; Path=/a
+b==x=; Domain=www.example.com; HostOnly; SameSite=Strict; Path=/dir;x
+=value only; Domain=www.example.com; HostOnly; Path=/dir;x
+c=; Domain=www.example.com; HostOnly; Secure; SameSite=Lax; Path=/dir;x
+d=\xff\t\xfe; Domain=www.example.com; HostOnly; HttpOnly; Path=/dir;x
+e=1; Domain=example.com; Path=/dir;x
+ip=1; Domain=[::1]; HostOnly; Path=/
+";
+    assert!(text == whole.to_vec());
+    let mut again = Jar::with(Options::new().max_cookies(7));
+    assert!(set(&mut again, "https://old.example/", b"old=1").is_ok());
+    assert!(again.load(&text).is_ok());
+    assert!(again.save() == text && again.options() == Options::new().max_cookies(7));
+    assert!(sent(&mut again, "https://www.example.com/dir;x/y") == sent(&mut jar, "https://www.example.com/dir;x/y"));
+    // It goes on as before: the next is stored after them, and makes room where the options say so.
+    assert!(set(&mut again, "https://a.example/", b"new=1").is_ok());
+    assert!(again.cookies().len() == 7 && nth(&again, 6).name() == b"new");
+    assert!(again.load(b"crumbs 1\n").is_ok() && again.cookies().len() == 0 && again.load(b"crumbs 1").is_ok());
+}
+
+#[test]
+#[partial]
+fn an_altered_text_is_refused() {
+    let good = b"crumbs 1\na=1; Domain=a.example; HostOnly; Path=/\n";
+    assert!(load_error(good).is_none());
+    for text in [&b""[..], b"crumbs 2\n", b"a=1; Domain=a.example; HostOnly; Path=/\n", b"crumbs 1\r\n"] {
+        assert!(load_error(text) == Some((1, LoadErrorKind::Version)));
+    }
+    for line in [&b"a"[..], b"a=1", b"a=1; Path=/", b"a=1; Domain=a.example", b"a=1; Domain=a.example; path=/", b"a=1;Domain=a.example; Path=/",
+        b"a=1; Domain=a.example; Path=/\xff", b"a=1; Domain=\xff; Path=/", b"a; Domain=a.example; Path=/", b"a=1; Domain=a.example; Secure; HostOnly; Path=/",
+        b"a=1; Domain=a.example; Expires=; Path=/", b"a=1; Domain=a.example; Expires=-1; Path=/",
+        b"a=1; Domain=a.example; Expires=99999999999999999999; Path=/", b"a=1; Domain=a.example; SameSite=Strict; SameSite=Lax; Path=/",
+        b"a=1; Domain=a.example; Other; Path=/"]
+    {
+        let mut text = good.to_vec();
+        text.extend_from_slice(line);
+        assert!(load_error(&text) == Some((3, LoadErrorKind::Syntax)));
+    }
+    // Each cookie is checked as one from parts is.
+    for (line, error) in [(&b"=; Domain=a.example; Path=/"[..], CookieError::Empty), (b"b=1; Domain=com; Path=/", CookieError::PublicSuffix),
+        (b"b=1\r; Domain=a.example; Path=/", CookieError::Control), (b"b=1; Domain=a.example; Path=x", CookieError::Path),
+        (b"b= 1; Domain=a.example; Path=/", CookieError::Text), (b"b=1; Domain=a b; Path=/", CookieError::Domain),
+        (b"__Host-b=1; Domain=a.example; Secure; Path=/", CookieError::Prefix), (b"b=1; Domain=a.example; SameSite=None; Path=/", CookieError::SameSite),
+        (&long(b"b=1; Domain=a.example; Path=/", MAX_ATTRIBUTE), CookieError::TooLong)]
+    {
+        let mut text = good.to_vec();
+        text.extend_from_slice(line);
+        assert!(load_error(&text) == Some((3, LoadErrorKind::Cookie(error))));
+    }
+    let mut twice = good.to_vec();
+    twice.extend_from_slice(b"a=2; Domain=a.example; HostOnly; Path=/\n");
+    assert!(load_error(&twice) == Some((3, LoadErrorKind::Repeated)));
+}
+
+#[test]
+#[partial]
+fn a_text_with_more_cookies_than_the_jar_may_have_is_refused() {
+    let text = b"crumbs 1\na=1; Domain=a.example; Path=/\nb=1; Domain=a.example; Path=/\nc=1; Domain=b.example; Path=/\n";
+    for (options, line) in [(Options::new().max_cookies(2), 4), (Options::new().max_per_domain(1), 3), (Options::new().max_cookies(0), 2),
+        (Options::new().max_cookies(2).refuse_when_full(), 4)]
+    {
+        let mut jar = Jar::with(options);
+        if options.max_cookies > 0 {
+            assert!(set(&mut jar, "https://old.example/", b"old=1").is_ok());
+        }
+        let before = jar.save();
+        let error = jar.load(text).err().unwrap();
+        assert!(error.line() == line && error.kind() == LoadErrorKind::Cookie(CookieError::Full));
+        // The jar is as it was.
+        assert!(jar.save() == before && jar.options() == options);
+    }
+    assert!(Jar::with(Options::new().max_cookies(3).max_per_domain(2)).load(text).is_ok());
+}
+
+// ---- What is shown
+
+#[test]
+#[partial]
+fn no_value_is_shown() {
+    let mut jar = Jar::new();
+    assert!(set(&mut jar, "https://a.example/", b"id=s3cret").is_ok());
+    let line = SetCookie::parse(b"id=s3cret; Path=/").ok().unwrap();
+    for text in [format!("{jar:?}"), format!("{:?}", nth(&jar, 0)), format!("{line:?}"), format!("{line:#?}")] {
+        assert!(!holds(&text, "s3cret") && text.len() > 10);
+    }
+    assert!(holds(&format!("{line:?}"), "value_length: 6") && holds(&format!("{:?}", nth(&jar, 0)), "domain: \"a.example\""));
+}
+
+#[test]
+#[partial]
+fn errors_say_what_is_wrong() {
+    assert!(CookieError::PublicSuffix.to_string() == "the cookie's domain is a public suffix");
+    assert!(AddressError::Host.to_string() == "the host is no host of a URL");
+    let error = Jar::new().load(b"crumbs 1\n=; Domain=a.example; Path=/").err().unwrap();
+    assert!(error.to_string() == "line 2 of the saved cookies: the cookie has no name and no value");
+}

@@ -1,0 +1,31 @@
+// Copyright 2026 The crumbs contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! HTTP cookies for a client: a `Set-Cookie` line read into a cookie, a jar that keeps cookies, and the `Cookie` line of a
+//! request. It follows draft-ietf-httpbis-rfc6265bis-22, "Cookies: HTTP State Management Mechanism".
+//!
+//! A program that logs in and keeps its session needs [`Address`] and three functions of [`Jar`]: `receive`, `header` and
+//! `save`. One that shows pages of several sites also says in which [`Context`] a request is made, for SameSite.
+//!
+//! The can does no input or output: the caller sends the requests, reads the clock and writes the files. Times are whole
+//! seconds since 1970-01-01 00:00 UTC.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod address;
+mod cookie;
+mod error;
+mod jar;
+mod saved;
+mod set_cookie;
+mod text;
+
+pub use address::Address;
+pub use cookie::{Cookie, Parts, SameSite};
+pub use error::{AddressError, CookieError, LoadError, LoadErrorKind};
+pub use jar::{Context, Jar, MAX_COOKIES, MAX_PER_DOMAIN, Options};
+pub use set_cookie::{MAX_AGE, MAX_ATTRIBUTE, MAX_NAME_VALUE, SetCookie};
+
+#[cfg(test)]
+mod tests;
