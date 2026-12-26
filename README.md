@@ -4,23 +4,32 @@ HTTP cookies for a client: it reads `Set-Cookie`, keeps the cookies in a jar wit
 saves and loads a session.
 
 ```rattle
-use crumbs::{Address, Jar};
+use crumbs::{Address, AddressError, Jar, LoadError};
 
-/// Logs in, reads the inbox, and keeps the session for the next run. `post` and `get` are the program's own HTTP.
-fn inbox(jar: &mut Jar, form: &[u8], now: u64) -> Result<Vec<u8>, Failure> {
+/// Keeps the cookies that the response to a login sets. `lines` are the values of its Set-Cookie fields.
+fn logged_in(jar: &mut Jar, lines: &[Vec<u8>], now: u64) -> Result<(), AddressError> {
     let login = Address::https("example.com", "/login")?;
-    for line in post(&login, form)?.set_cookie_lines() {
+    for line in lines {
         let _ = jar.receive(&login, line, now);              // a refused cookie does not make the response wrong
     }
-    let inbox = Address::https("example.com", "/inbox")?;
-    get(&inbox, jar.header(&inbox, now))                     // None: send no Cookie field
+    Ok(())
 }
 
-let mut jar = Jar::new();
-jar.load(&saved)?;                                           // if there is a session from before
-let page = inbox(&mut jar, form, now)?;
-write_private("session.cookies", &jar.save())?;              // as secret as a password
+/// The Cookie field of the request for the inbox. None: send no such field.
+fn for_inbox(jar: &mut Jar, now: u64) -> Result<Option<Vec<u8>>, AddressError> {
+    let inbox = Address::https("example.com", "/inbox")?;
+    Ok(jar.header(&inbox, now))
+}
+
+/// The jar of a session before, from what `jar.save()` gave then. That text is as secret as a password.
+fn opened(saved: &[u8]) -> Result<Jar, LoadError> {
+    let mut jar = Jar::new();
+    jar.load(saved)?;
+    Ok(jar)
+}
 ```
+
+An error type of your own that holds one of crumbs' errors needs `#[derive(Drop)]`.
 
 **If the program talks to hosts that it does not trust, tell crumbs their public suffixes.** crumbs has no list of them. Without one it
 refuses only a domain of one label, such as `com`, so a server at `evil.co.uk` can set a cookie that `bank.co.uk` then gets. With a list, look up

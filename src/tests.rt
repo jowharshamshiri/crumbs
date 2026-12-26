@@ -899,3 +899,40 @@ fn errors_say_what_is_wrong() {
     let error = Jar::new().load(b"crumbs 1\n=; Domain=a.example; Path=/").err().unwrap();
     assert!(error.to_string() == "line 2 of the saved cookies: the cookie has no name and no value");
 }
+
+// The functions of the README's example, as they stand there.
+
+/// Keeps the cookies that the response to a login sets. `lines` are the values of its Set-Cookie fields.
+fn logged_in(jar: &mut Jar, lines: &[Vec<u8>], now: u64) -> Result<(), AddressError> {
+    let login = Address::https("example.com", "/login")?;
+    for line in lines {
+        let _ = jar.receive(&login, line, now);              // a refused cookie does not make the response wrong
+    }
+    Ok(())
+}
+
+/// The Cookie field of the request for the inbox. None: send no such field.
+fn for_inbox(jar: &mut Jar, now: u64) -> Result<Option<Vec<u8>>, AddressError> {
+    let inbox = Address::https("example.com", "/inbox")?;
+    Ok(jar.header(&inbox, now))
+}
+
+/// The jar of a session before, from what `jar.save()` gave then. That text is as secret as a password.
+fn opened(saved: &[u8]) -> Result<Jar, LoadError> {
+    let mut jar = Jar::new();
+    jar.load(saved)?;
+    Ok(jar)
+}
+
+#[test]
+#[partial]
+fn the_example_logs_in_and_goes_on_in_the_next_run() {
+    let mut jar = Jar::new();
+    let lines = [b"sid=abc; Path=/; Secure; HttpOnly".to_vec(), b"theme=dark; Path=/inbox".to_vec(), b"stray=1; Domain=example.org".to_vec()];
+    assert!(logged_in(&mut jar, &lines, NOW).is_ok());
+    let field = for_inbox(&mut jar, NOW).ok().unwrap();
+    assert!(field.as_deref() == Some(b"theme=dark; sid=abc"));
+    let mut next = opened(&jar.save()).ok().unwrap();
+    assert!(for_inbox(&mut next, NOW).ok().unwrap() == field);
+    assert!(for_inbox(&mut Jar::new(), NOW).ok().unwrap().is_none());
+}

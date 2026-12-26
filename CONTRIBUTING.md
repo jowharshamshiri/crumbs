@@ -18,4 +18,4 @@ conformance/run.sh            # the standard's cases
 tools/mutants.sh /tmp/crumbs-mutants               # the tests find defects
 ```
 
-The can holds the first three rows, `README.md` and `LICENSE`: `rack can list` shows what is in it.
+The can holds the first three rows, `README.md` and `LICENSE`: `rack can list` shows what is in it. The example of `README.md` is in `src/tests.rt`: change both.
