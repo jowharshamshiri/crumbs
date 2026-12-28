@@ -10,7 +10,7 @@
 //! The can does no input or output: the caller sends the requests, reads the clock and writes the files. Times are whole
 //! seconds since 1970-01-01 00:00 UTC.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 mod address;

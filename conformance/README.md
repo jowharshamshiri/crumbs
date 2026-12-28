@@ -1,7 +1,7 @@
 # Conformance
 
 `run.sh` runs crumbs on the cookie tests of web-platform-tests whose cases are tables, and fails if one gives another result. It needs
-an installed Rattle toolchain 0.3.58.
+an installed Rattle toolchain 0.27.376.
 
 | File in `cookies/` | Cases |
 |---|---|

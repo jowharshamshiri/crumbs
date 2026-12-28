@@ -2,10 +2,10 @@ schema = 1
 name = "crumbs"
 kind = "lib"
 version = "{{ project.version }}"
-toolchain = "0.3.58"
+toolchain = "0.27.376"
 description = "HTTP cookies for a client: read Set-Cookie, keep the cookies in a jar with limits, write Cookie, save and load a session"
 homepage = "https://github.com/jowharshamshiri/crumbs"
 license = "Apache-2.0"
 
 [dependencies]
-almanac = "0.2.49"
+almanac = "0.3.54"
